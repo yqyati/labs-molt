@@ -12,7 +12,7 @@ YANGQINGYU_MOUNT_ROOT="${YANGQINGYU_MOUNT_ROOT:-$GPFS2_ROOT/yangqingyu}"
 GPFS1_USER_ROOT="${GPFS1_USER_ROOT:-$GPFS1_ROOT/yangqingyu}"
 SCI_RESEARCH_ROOT="${SCI_RESEARCH_ROOT:-$GPFS2_ROOT/scientific_reasoning_and_research}"
 SCIENCE_AGENT_ROOT="${SCIENCE_AGENT_ROOT:-$YANGQINGYU_MOUNT_ROOT/workspace/harness/science-agent-sandbox}"
-DEEPSEEK_ROOT="$SCIENCE_AGENT_ROOT/deepseek-harness"
+DEEPSEEK_ROOT="${DSH_ROOT:-$YANGQINGYU_MOUNT_ROOT/workspace/harness/deepseek-harness}"
 
 export MODEL_PATH="${MODEL_PATH:-$SCI_RESEARCH_ROOT/yangqingyu/model/qwen35_sft479_nemo_moe_visual}"
 export DATASET="${DATASET:-$SCI_RESEARCH_ROOT/yangqingyu/rft/molt_science_legacy/train.jsonl}"
