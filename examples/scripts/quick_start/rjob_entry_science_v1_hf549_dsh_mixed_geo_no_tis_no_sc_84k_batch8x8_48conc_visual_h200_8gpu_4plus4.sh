@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Science V1 RL with a fixed per-question Science/DSH harness split.
 # Starts from the original SFT479 base: 84k context, 8x8 rollouts, 48 concurrent,
-# 4 actor GPUs + 4 vLLM GPUs, and HF checkpoints every 100 steps.
+# 4 actor GPUs + 4 vLLM GPUs, and HF checkpoints every 50 steps.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -40,7 +40,7 @@ export RUN_NAME="${RUN_NAME:-science_v1_sft479_dsh_mixed_geo_no_tis_no_sc_84k_ba
 export RUN_ROOT="${RUN_ROOT:-$GPFS1_USER_ROOT/workspace/labs-molt/runs/$RUN_NAME}"
 export MIXED_DATASET="${MIXED_DATASET:-$DEEPSEEK_ROOT/data/mixed/$RUN_NAME.jsonl}"
 export DSH_FRACTION="${DSH_FRACTION:-0.5}" MIXED_DATA_SEED="${MIXED_DATA_SEED:-1}"
-export SAVE_STEPS="${SAVE_STEPS:-100}"
+export SAVE_STEPS="${SAVE_STEPS:-50}"
 
 exec bash "$SCRIPT_DIR/rjob_entry_science_legacy_react_h200_8gpu_4plus4.sh" \
   --actor.adam.lr 1e-6 --actor.freeze_moe_router --actor.freeze_visual_encoder --actor.log_entropy \

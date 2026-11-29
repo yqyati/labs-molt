@@ -32,6 +32,7 @@ namespace = {
     "os": os,
     "is_storage_full": storage_io.is_storage_full,
     "retry_on_storage_full": storage_io.retry_on_storage_full,
+    "storage_destinations": storage_io.storage_destinations,
     "torch_dist_barrier_and_cuda_sync": lambda: None,
 }
 exec(compile(ast.fix_missing_locations(ast.Module(body=[ast.ClassDef(

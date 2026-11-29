@@ -38,7 +38,7 @@ from molt.trainer.fsdp import FsdpStrategy
 from molt.trainer.fsdp.refit import gather_full_param
 from molt.utils import get_tokenizer
 from molt.utils.distributed_util import stateless_init_process_group, torch_dist_barrier_and_cuda_sync
-from molt.utils.io import is_storage_full, retry_on_storage_full
+from molt.utils.io import is_storage_full, retry_on_storage_full, storage_destinations, write_file
 from molt.utils.logging_utils import init_logger
 from molt.utils.vlm_utils import merge_mm_train_inputs
 
@@ -464,16 +464,16 @@ class PolicyTrainer:
         if dump_path and rollout_log_probs is not None and not getattr(self, "_rollout_logprob_dumped", False):
             self._rollout_logprob_dumped = True
             if torch.distributed.get_rank() == 0:
-                with open(dump_path, "w") as f:
-                    f.write("pos\ttoken_id\tvllm_logp\tactor_logp\tmask\n")
-                    rows = zip(
-                        sequences[0, 1:].tolist(),
-                        rollout_log_probs[0].float().tolist(),
-                        action_log_probs[0].detach().float().tolist(),
-                        action_mask[0].long().tolist(),
-                    )
-                    for j, (t, v, a, m) in enumerate(rows):
-                        f.write(f"{j}\t{t}\t{v:.6f}\t{a:.6f}\t{m}\n")
+                rows = zip(
+                    sequences[0, 1:].tolist(),
+                    rollout_log_probs[0].float().tolist(),
+                    action_log_probs[0].detach().float().tolist(),
+                    action_mask[0].long().tolist(),
+                )
+                payload = "pos\ttoken_id\tvllm_logp\tactor_logp\tmask\n" + "".join(
+                    f"{j}\t{t}\t{v:.6f}\t{a:.6f}\t{m}\n" for j, (t, v, a, m) in enumerate(rows)
+                )
+                dump_path = write_file(dump_path, payload)
                 logger.info(f"MOLT_DUMP_ROLLOUT_LOGPROBS: wrote token-level logprob dump to {dump_path}")
 
         # Stage 3: compute policy loss and metric-only policy diagnostics.
@@ -961,14 +961,7 @@ class PolicyModelActor(BaseModelActor):
 
     def _save_with_storage_fallback(self, save, path_key, path, **kwargs):
         """Try each storage root before waiting for space on the last destination."""
-        roots = os.environ.get("MOLT_CKPT_FALLBACK_ROOT", "").split(os.pathsep)
-        original = os.path.abspath(path)
-        destinations = [path]
-        for root in roots:
-            if root:
-                fallback = os.path.join(os.path.abspath(root), original.lstrip(os.sep))
-                if fallback not in destinations:
-                    destinations.append(fallback)
+        destinations = storage_destinations(path)
         start = min(getattr(self, "_checkpoint_storage_index", 0), len(destinations) - 1)
         for index in range(start, len(destinations)):
             destination = destinations[index]

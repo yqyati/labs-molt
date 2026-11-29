@@ -24,6 +24,8 @@ import os
 import sys
 from typing import Any, Dict
 
+from molt.utils.io import is_storage_full, storage_destinations
+
 _FORMAT = "%(levelname)s %(asctime)s %(filename)s:%(lineno)d] %(message)s"
 _DATE_FORMAT = "%m-%d %H:%M:%S"
 
@@ -132,24 +134,60 @@ class TensorboardLogger:
     def __init__(self, args) -> None:
         from torch.utils.tensorboard import SummaryWriter
 
-        os.makedirs(args.logger.tensorboard_dir, exist_ok=True)
-        log_dir = os.path.join(args.logger.tensorboard_dir, args.logger.wandb.run_name)
-        self.writer = SummaryWriter(log_dir=log_dir)
+        log_dir = os.path.abspath(os.path.join(args.logger.tensorboard_dir, args.logger.wandb.run_name))
+        self.log_dirs = storage_destinations(log_dir)
+        self.storage_index = 0
+        self.writer = None
+        self.writer_class = SummaryWriter
+        self._write(lambda writer: None)
+
+    def _write(self, operation):
+        while self.storage_index < len(self.log_dirs):
+            log_dir = self.log_dirs[self.storage_index]
+            try:
+                if self.writer is None:
+                    self.writer = self.writer_class(log_dir=log_dir)
+                operation(self.writer)
+                # Surface asynchronous disk errors while this batch can still be retried.
+                self.writer.flush()
+                return
+            except Exception as exc:
+                if not is_storage_full(exc):
+                    raise
+                _root_logger.warning("TensorBoard storage exhausted at %s: %s", log_dir, exc)
+                self.close()
+                self.storage_index += 1
+        _root_logger.error("TensorBoard disabled: all storage destinations exhausted; training continues")
 
     def log_train(self, global_step: int, logs_dict: Dict[str, Any]) -> None:
-        generated_samples = logs_dict.get("generated_samples")
-        for k, v in logs_dict.items():
-            if k == "generated_samples" and v is not None:
-                text, reward = generated_samples
-                formatted_text = f"Sample:\n{text}\n\nReward: {reward:.4f}"
-                self.writer.add_text("train/generated_samples", formatted_text, global_step)
-            elif v is not None:
-                self.writer.add_scalar(f"train/{k}", v, global_step)
+        def write(writer):
+            for k, v in logs_dict.items():
+                if k == "generated_samples" and v is not None:
+                    text, reward = v
+                    formatted_text = f"Sample:\n{text}\n\nReward: {reward:.4f}"
+                    writer.add_text("train/generated_samples", formatted_text, global_step)
+                elif v is not None:
+                    writer.add_scalar(f"train/{k}", v, global_step)
+
+        if self.storage_index < len(self.log_dirs):
+            self._write(write)
 
     def log_eval(self, global_step: int, logs_dict: Dict[str, Any]) -> None:
-        for k, v in logs_dict.items():
-            if v is not None:
-                self.writer.add_scalar(f"eval/{k}", v, global_step)
+        def write(writer):
+            for k, v in logs_dict.items():
+                if v is not None:
+                    writer.add_scalar(f"eval/{k}", v, global_step)
+
+        if self.storage_index < len(self.log_dirs):
+            self._write(write)
 
     def close(self) -> None:
-        self.writer.close()
+        if self.writer is not None:
+            try:
+                self.writer.close()
+            except Exception as exc:
+                if not is_storage_full(exc):
+                    raise
+                _root_logger.warning("TensorBoard close failed because storage is exhausted: %s", exc)
+            finally:
+                self.writer = None

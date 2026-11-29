@@ -20,6 +20,7 @@ import copy
 import hashlib
 import json
 import os
+import time
 from collections import defaultdict
 from typing import Dict, List, Optional, Tuple
 from uuid import uuid4
@@ -33,6 +34,7 @@ from vllm import SamplingParams
 from molt.agents.base import _first_scalar as _to_scalar  # dedupe: same tensor/list/scalar normalizer
 from molt.trainer.algorithm.experience import Experience, get_model_parallel_size
 from molt.utils.logging_utils import init_logger
+from molt.utils.io import storage_destinations, write_file
 
 logger = init_logger(__name__)
 
@@ -145,10 +147,10 @@ class SamplesGenerator:
             # originals stay lazy and the current step still ships them cheaply.
             local = [copy.copy(s).reload() for s in finished]
             d = os.path.join(os.path.dirname(self.args.ckpt.path.rstrip("/")), "rollout_warm")
-            os.makedirs(d, exist_ok=True)
             self._warm_seq = getattr(self, "_warm_seq", 0) + 1
             path = os.path.join(d, f"{self._BUFFER}.{os.getpid()}.{self._warm_seq}")  # pid+seq: unique per step
-            torch.save(local, path)
+            path = write_file(path, local, serializer=torch.save)
+            d = os.path.dirname(path)
             for stale in sorted(os.scandir(d), key=lambda e: e.stat().st_mtime)[:-3]:  # keep newest 3; bound disk
                 os.remove(stale.path)
             return {"buffer_file": path}
@@ -182,10 +184,9 @@ class SamplesGenerator:
         exhausted = False
         progress = tqdm(total=len(self.eval_dataloader), desc="Generate eval samples")
         dump_dir = getattr(getattr(self.args, "train", None), "rollout_dump_dir", None)
-        trace_file = None
-        if dump_dir:
-            os.makedirs(dump_dir, exist_ok=True)
-            trace_file = open(os.path.join(dump_dir, "eval_trace.jsonl"), "w", encoding="utf-8")
+        trace_path = os.path.join(dump_dir, "eval_trace.jsonl") if dump_dir else None
+        if trace_path:
+            write_file(trace_path, b"")
         try:
             while not exhausted or pending_refs:
                 free_slots = eval_batch_size - len(pending_refs)
@@ -204,33 +205,26 @@ class SamplesGenerator:
                 ready_refs, pending_refs = ray.wait(pending_refs, num_returns=1, timeout=10.0)
                 for ref in ready_refs:
                     finished = self._filter_group(ref, False, drop_counts, is_eval=True, **generate_kwargs)
-                    if trace_file is not None and finished:
-                        dump_path = trace_file.name
+                    if trace_path is not None and finished:
+                        dump_path = trace_path
                         if not getattr(self.args.eval, "trace_only", True):
                             # Persist local tensors, not Ray refs that die with their runner.
                             local = [copy.copy(sample).reload() for sample in finished]
                             dump_path = os.path.join(dump_dir, f"eval_rollout_{len(all_experiences):06d}.pt")
-                            with open(dump_path, "wb") as tensor_file:
-                                torch.save(local, tensor_file)
-                                tensor_file.flush()
-                                os.fsync(tensor_file.fileno())
+                            dump_path = write_file(dump_path, local, serializer=torch.save)
                         for sample in finished:
                             info = {key: _to_scalar(value) if isinstance(value, torch.Tensor) and value.numel() == 1 else value
                                     for key, value in (sample.info or {}).items()}
-                            trace_file.write(json.dumps({
+                            write_file(trace_path, json.dumps({
                                 "prompt": sample.prompts[0], "label": sample.labels[0],
                                 "reward": _to_scalar(sample.rewards), "score": _to_scalar(sample.scores),
                                 "response_length": _to_scalar(sample.response_length), "truncated": _to_scalar(sample.truncated),
                                 "info": info,
-                            }, ensure_ascii=False, default=str) + "\n")
-                        trace_file.flush()
-                        os.fsync(trace_file.fileno())
+                            }, ensure_ascii=False, default=str) + "\n", append=True)
                         logger.info(f"[eval_rollout_dump] saved {len(finished)} completed samples to {dump_path}")
                     all_experiences.extend(finished)
                     progress.update(1)
         finally:
-            if trace_file is not None:
-                trace_file.close()
             progress.close()
             self._eval_dataloader_iter = None
         if drop_counts:
@@ -495,9 +489,10 @@ class SamplesGenerator:
                 "accuracy": correct / expected if binary else None,
                 "rollouts": list(rollouts.values()),
             }
-            os.makedirs(record_dir, exist_ok=True)
-            with open(os.path.join(record_dir, "question_scores.jsonl"), "a", encoding="utf-8") as stream:
-                stream.write(json.dumps(record, ensure_ascii=False) + "\n")
+            path = os.path.join(record_dir, "question_scores.jsonl")
+            saved = write_file(path, json.dumps(record, ensure_ascii=False) + "\n", append=True,
+                               start=getattr(self, "_question_score_storage_index", 0))
+            self._question_score_storage_index = storage_destinations(path).index(saved)
         if invalid_rewards:
             if not is_eval:
                 drop_counts["invalid_reward"] += len(group_samples)

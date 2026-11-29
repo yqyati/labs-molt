@@ -37,6 +37,7 @@ from molt.trainer.rollout.samples_generator import SamplesGenerator
 from molt.trainer.vllm.vllm_engine import batch_vllm_engine_call
 from molt.trainer.workers.actor_group import RayActorGroup
 from molt.utils.distributed_sampler import DistributedSampler
+from molt.utils.io import write_file
 from molt.utils.logging_utils import TensorboardLogger, WandbLogger, init_logger
 from molt.utils.utils import get_tokenizer
 
@@ -787,10 +788,10 @@ class GenerateSamplesActor:
                         if not self._partial_rollout:
                             ray.get(self.vllm_lock.release.remote())
                     if self.args.train.rollout_dump_dir and rollout_samples:
-                        os.makedirs(self.args.train.rollout_dump_dir, exist_ok=True)
                         dump_path = os.path.join(self.args.train.rollout_dump_dir, f"rollout_step{global_step}.pt")
                         # Persist tensors, not Ray handles that expire when runners stop.
-                        torch.save([copy.copy(sample).reload() for sample in rollout_samples], dump_path)
+                        dump_path = write_file(dump_path, [copy.copy(sample).reload() for sample in rollout_samples],
+                                               serializer=torch.save)
                         logger.info(f"[rollout_dump] wrote {len(rollout_samples)} samples to {dump_path}")
 
                 if rollout_samples:
@@ -831,9 +832,8 @@ class GenerateSamplesActor:
                 eval_kwargs[key] = override
         samples_list = self.samples_generator.generate_eval_samples(**eval_kwargs)
         if self.args.train.rollout_dump_dir and not getattr(self.args.eval, "trace_only", True):
-            os.makedirs(self.args.train.rollout_dump_dir, exist_ok=True)
             eval_dump_path = os.path.join(self.args.train.rollout_dump_dir, "eval_rollouts.pt")
-            torch.save(samples_list, eval_dump_path)
+            eval_dump_path = write_file(eval_dump_path, samples_list, serializer=torch.save)
             logger.info(f"[eval_rollout_dump] wrote {len(samples_list)} samples to {eval_dump_path}")
         return compute_eval_metrics(self.eval_dataloader, samples_list, eval_n)
 
