@@ -11,6 +11,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
+import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
@@ -25,11 +26,12 @@ io_spec.loader.exec_module(storage_io)
 tree = ast.parse((ROOT / "molt/trainer/workers/policy_actor.py").read_text())
 actor = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "PolicyModelActor")
 methods = [n for n in actor.body if isinstance(n, ast.FunctionDef) and n.name in {
-    "_save_with_storage_fallback", "save_checkpoint", "export_hf_model",
+    "_save_with_storage_fallback", "save_checkpoint", "export_hf_model", "fit",
 }]
 namespace = {
     "errno": errno,
     "os": os,
+    "torch": torch,
     "is_storage_full": storage_io.is_storage_full,
     "retry_on_storage_full": storage_io.retry_on_storage_full,
     "storage_destinations": storage_io.storage_destinations,
@@ -237,6 +239,52 @@ class CheckpointStorageTests(unittest.TestCase):
         strategy.prune_checkpoints.assert_called_once_with(
             str(self.fallback / "primary/hf"), "global_step50", 2, 0,
         )
+
+    def test_final_export_reuses_complete_snapshot_on_fallback_without_copying(self):
+        strategy = self.actor.strategy
+        strategy.args = SimpleNamespace(ckpt=SimpleNamespace(
+            output_dir=str(self.root / "primary/hf"), max_num=0, max_mem=0,
+        ))
+        strategy.checkpoint = checkpoint.CheckpointManager(SimpleNamespace())
+        calls = []
+
+        def save(model, tokenizer, output_dir):
+            calls.append(output_dir)
+            if len(calls) == 1:
+                raise OSError(errno.EDQUOT, "quota")
+            Path(output_dir).mkdir(parents=True)
+            Path(output_dir, "config.json").write_text('{"model_type":"qwen"}')
+            Path(output_dir, "model.safetensors").write_bytes(b"saved weights")
+
+        strategy.save_model = Mock(side_effect=save)
+        strategy.prune_checkpoints = Mock()
+        self.actor.actor = object()
+        self.actor.tokenizer = object()
+        self.actor.save_hf_ckpt = True
+        self.actor.save_checkpoint("global_step100", {"global_step": 100})
+        snapshot = Path(self.actor._last_hf_snapshot)
+        self.actor.export_hf_model()
+        self.assertEqual(strategy.save_model.call_count, 2)
+        for name in ("config.json", "model.safetensors"):
+            final = snapshot.parent / name
+            self.assertTrue(final.is_symlink())
+            self.assertEqual(final.read_bytes(), (snapshot / name).read_bytes())
+            self.assertTrue(os.path.samefile(final, snapshot / name))
+
+    def test_training_after_checkpoint_requires_fresh_final_export(self):
+        strategy = self.actor.strategy
+        strategy.args = SimpleNamespace(ckpt=SimpleNamespace(output_dir=str(self.root / "final")))
+        strategy.save_model = Mock()
+        self.actor.actor = Mock()
+        self.actor.tokenizer = object()
+        self.actor.trainer = SimpleNamespace(policy_train=Mock(return_value={}), replay_buffer=Mock())
+        self.actor._last_hf_snapshot = str(self.root)
+        with patch.object(torch.cuda, "empty_cache"), patch.object(torch.cuda, "synchronize"):
+            self.actor.fit()
+        self.assertIsNone(self.actor._last_hf_snapshot)
+        self.actor.export_hf_model()
+        strategy.save_model.assert_called_once()
+        self.assertEqual(strategy.save_model.call_args.kwargs["output_dir"], str(self.root / "final"))
 
     def test_retry_on_storage_full_waits_then_succeeds(self):
         write = Mock(side_effect=[OSError(errno.ENOSPC, "full"), OSError(errno.EDQUOT, "quota"), None])

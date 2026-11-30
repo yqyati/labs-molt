@@ -952,6 +952,7 @@ class PolicyModelActor(BaseModelActor):
         torch.cuda.empty_cache()
         status = {}
         if train:
+            self._last_hf_snapshot = None
             self.actor.train()
             status = self.trainer.policy_train(kl_ctl)
         self.trainer.replay_buffer.clear()
@@ -982,13 +983,31 @@ class PolicyModelActor(BaseModelActor):
             return destination
 
     def export_hf_model(self):
-        """Export HF safetensors snapshot to ckpt.output_dir.
+        """Publish final HF weights, reusing a snapshot if no training followed it.
 
         This is NOT a resumable checkpoint — for that, see ``save_checkpoint``
         (DCP rolling save). Called once at end of training to produce a
         deployable HF model directory.
         """
         args = self.strategy.args
+
+        snapshot = getattr(self, "_last_hf_snapshot", None)
+        if snapshot and os.path.isdir(snapshot):
+            # Publish the already saved weights at the final HF path without copying them.
+            def publish(output_dir):
+                with self.strategy.checkpoint._checkpoint_write():
+                    if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
+                        os.makedirs(output_dir, exist_ok=True)
+                        for name in os.listdir(snapshot):
+                            destination = os.path.join(output_dir, name)
+                            temporary = destination + ".final.tmp"
+                            if os.path.lexists(temporary):
+                                os.unlink(temporary)
+                            os.symlink(os.path.relpath(os.path.join(snapshot, name), output_dir), temporary)
+                            os.replace(temporary, destination)
+            self._save_with_storage_fallback(publish, "output_dir", args.ckpt.output_dir)
+            self.strategy.print(f"Final HF model reuses checkpoint at {snapshot}")
+            return
 
         self._save_with_storage_fallback(
             self.strategy.save_model, "output_dir", args.ckpt.output_dir,
@@ -1048,6 +1067,7 @@ class PolicyModelActor(BaseModelActor):
                 model=self.actor, tokenizer=self.tokenizer,
             )
             self.strategy.prune_checkpoints(os.path.dirname(saved), tag, args.ckpt.max_num, args.ckpt.max_mem)
+            self._last_hf_snapshot = saved
         else:
             self._save_with_storage_fallback(
                 self.strategy.save_ckpt, "ckpt_path", os.path.join(args.ckpt.path, "_actor"),
