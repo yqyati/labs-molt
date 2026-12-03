@@ -656,6 +656,14 @@ class SamplesGenerator:
             logger.warning("Skipping rollout response with empty observation_tokens.")
             return None, "empty_tokens"
 
+        # A generated media placeholder has no visual features in a text-only rollout.
+        # Reject it before CP position encoding attempts to read a missing grid.
+        if not response.mm_train_inputs and media_ids:
+            orphan_ids = set(trajectory_tokens[:truncate_length]) & media_ids
+            if orphan_ids:
+                logger.warning("Skipping text-only rollout with media token IDs %s and no visual inputs.", sorted(orphan_ids))
+                return None, "vlm_missing_inputs"
+
         # VLM safety: the truncation below cuts the token sequence at `truncate_length` but
         # mm_train_inputs (pixel_values / image_grid_thw) stays full-size. If truncation removes any
         # image/video placeholder token, the actor's vit-embed scatter misaligns with the pixel_values

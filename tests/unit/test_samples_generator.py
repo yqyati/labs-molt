@@ -541,6 +541,20 @@ def test_training_refills_failed_judge_even_without_dynamic_filtering(monkeypatc
     assert metrics["rollout/dropped/invalid_reward"] == 1
 
 
+@pytest.mark.parametrize("media_token_id", [248056, 248057])
+def test_process_response_drops_media_token_without_visual_inputs(media_token_id):
+    trajectory = Trajectory(
+        prompt="p", label="l", images=None, observation_text="",
+        observation_tokens=[1, 2, media_token_id, 3],
+        action_ranges=[(2, 4)], rollout_log_probs=[0.0] * 4, reward=1.0, scores=1.0,
+    )
+    experience, reason = SamplesGenerator._process_response_into_experience(
+        trajectory, media_ids={248056, 248057}, truncate_length=4,
+    )
+    assert experience is None
+    assert reason == "vlm_missing_inputs"
+
+
 def test_process_response_preserves_text_info_through_replay_buffer_append():
     experience, drop_reason = SamplesGenerator._process_response_into_experience(
         Trajectory(

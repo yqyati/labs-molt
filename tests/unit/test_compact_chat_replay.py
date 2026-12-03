@@ -128,7 +128,8 @@ class TextOnlyImageTokenTests(unittest.TestCase):
         selected = [n for n in nodes if getattr(n, "name", "") in {"_run_turn", "_build_sampling_params"}]
         prompts, calls = [], []
         sampling = SimpleNamespace(max_tokens=100, logprobs=1, min_tokens=0, bad_words=["existing"])
-        processor = SimpleNamespace(image_token="<|image_pad|>", apply_chat_template=lambda *a, **kw: "quote <|image_pad|>")
+        processor = SimpleNamespace(image_token="<|image_pad|>", video_token="<|video_pad|>",
+                                    apply_chat_template=lambda *a, **kw: "quote <|image_pad|> <|video_pad|>")
 
         async def generate(ids, sp, **kwargs):
             calls.append(sp)
@@ -158,10 +159,10 @@ class TextOnlyImageTokenTests(unittest.TestCase):
         self.assertEqual(sampling.bad_words, ["existing"])
         return prompts, calls
 
-    def test_text_only_prompt_quotes_marker_and_blocks_generated_image_token(self):
+    def test_text_only_prompt_quotes_markers_and_blocks_generated_media_tokens(self):
         prompts, calls = self.run_turn([])
-        self.assertEqual(prompts, ["quote < |image_pad|>"])
-        self.assertEqual(calls[0].bad_words, ["existing", "<|image_pad|>"])
+        self.assertEqual(prompts, ["quote < |image_pad|> < |video_pad|>"])
+        self.assertEqual(calls[0].bad_words, ["existing", "<|image_pad|>", "<|video_pad|>"])
         router = SOURCE.parents[1] / "trainer/rollout/router.py"
         function = next(n for n in ast.parse(router.read_text()).body if getattr(n, "name", "") == "_inference_sampling_params")
         ns = {}
@@ -172,7 +173,7 @@ class TextOnlyImageTokenTests(unittest.TestCase):
 
     def test_real_image_prompt_and_generation_settings_remain_unchanged(self):
         prompts, calls = self.run_turn(["image"])
-        self.assertEqual(prompts, ["quote <|image_pad|>"])
+        self.assertEqual(prompts, ["quote <|image_pad|> <|video_pad|>"])
         self.assertEqual(calls[0].bad_words, ["existing"])
 
 
@@ -264,6 +265,21 @@ class AppendFinalizationTests(unittest.TestCase):
         asyncio.run(self.run_turn(self.state, self.session, self.body))
         self.assertEqual(self.calls[0][1], 2)
 
+    def test_images_from_every_new_tool_result_reach_feedback_tokenizer(self):
+        images = []
+        tokenize = self.forward_globals["_tokenize_feedback"]
+
+        def capture(processor, text, new_images, traj, max_length):
+            images.extend(new_images)
+            return tokenize(processor, text, new_images, traj, max_length)
+
+        self.forward_globals["_tokenize_feedback"] = capture
+        self.forward_globals["_content_to_text_and_images"] = lambda content: (content, [content])
+        self.body["messages"][-1:-1] = [
+            {"role": "tool", "content": "IMAGE1"}, {"role": "tool", "content": "IMAGE2"}]
+        asyncio.run(self.run_turn(self.state, self.session, self.body))
+        self.assertEqual(images, ["IMAGE1", "IMAGE2", "FINAL"])
+
     def test_full_context_returns_length_without_mutating_history(self):
         self.state.max_length = len(self.old_tokens) + len("\nUSER:FINAL ASSISTANT:")
         self.assertEqual(asyncio.run(self.run_turn(self.state, self.session, self.body)), ("", "length"))
@@ -283,6 +299,33 @@ class AppendFinalizationTests(unittest.TestCase):
         self.assertEqual(len(self.session.trajectories), 2)
         self.assertEqual(self.traj.observation_tokens, self.old_tokens)
         self.assertEqual(self.calls[0][0], [21, 22])
+
+    @unittest.skipUnless(os.environ.get("MOLT_TEST_CHAT_TEMPLATE"), "Set path to deployed Qwen template")
+    def test_actual_qwen_template_appends_all_tool_results_without_splitting(self):
+        from jinja2.sandbox import ImmutableSandboxedEnvironment
+
+        template = ImmutableSandboxedEnvironment().from_string(
+            Path(os.environ["MOLT_TEST_CHAT_TEMPLATE"]).read_text())
+        for count in (1, 2, 3):
+            with self.subTest(tool_results=count):
+                self.setUp()
+                self.processor.apply_chat_template = lambda chat, **kw: template.render(messages=chat, **kw)
+                tools = [{"role": "tool", "content": f"RESULT{i}"} for i in range(count)]
+                self.body["messages"] = self.body["messages"][:-1] + tools
+                self.body.pop("molt_append_finalization")
+                asyncio.run(self.run_turn(self.state, self.session, self.body))
+                delta = "".join(map(chr, self.delta))
+                expected = "<|im_start|>user" + "".join(
+                    f"\n<tool_response>\nRESULT{i}\n</tool_response>" for i in range(count)
+                ) + "<|im_end|>\n<|im_start|>assistant\n<think>\n"
+                self.assertEqual(delta, expected)
+                self.assertEqual(len(self.session.trajectories), 1)
+                self.assertEqual(self.calls[0][0], self.old_tokens + self.delta)
+                self.assertEqual(self.traj.observation_tokens, self.old_tokens + self.delta + [91, 92])
+                self.assertEqual(self.traj.rollout_log_probs,
+                                 [0, 0, -.1, -.1] + [0] * len(self.delta) + [-.2, -.3])
+                asyncio.run(self.run_turn(self.state, self.session, self.body))
+                self.assertEqual(len(self.calls), 1)
 
     @unittest.skipUnless(os.environ.get("MOLT_TEST_CHAT_TEMPLATE"), "Set path to deployed Qwen template")
     def test_actual_qwen_template_appends_only_new_user_turn(self):

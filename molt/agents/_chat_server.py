@@ -313,9 +313,11 @@ async def _run_turn(state: ChatServerState, session: _Session, body: dict) -> tu
     )
     chat, pil_images = _messages_to_chat(state, messages)
     # Text-only turns may quote media markers, but cannot supply their visual features.
-    image_token = getattr(state.processor, "image_token", None) if not pil_images else None
-    if image_token:
-        sp.bad_words = list(dict.fromkeys([*(getattr(sp, "bad_words", None) or []), image_token]))
+    media_tokens = [] if pil_images else [
+        token for key in ("image_token", "video_token") if (token := getattr(state.processor, key, None))
+    ]
+    if media_tokens:
+        sp.bad_words = list(dict.fromkeys([*(getattr(sp, "bad_words", None) or []), *media_tokens]))
     if append_finalization:
         # A new user turn can make Qwen re-render earlier reasoning. Finalization
         # instead keeps the actual token history and templates only the new turn.
@@ -337,12 +339,16 @@ async def _run_turn(state: ChatServerState, session: _Session, body: dict) -> tu
         full = closing + "\n" + full
     else:
         full = state.processor.apply_chat_template(chat, tokenize=False, add_generation_prompt=True, **kwargs)
-    if image_token:
-        full = full.replace(image_token, image_token.replace("<", "< "))
+    for token in media_tokens:
+        full = full.replace(token, token.replace("<", "< "))
     if extends and not append_finalization:
-        prefix = state.processor.apply_chat_template(chat[:-1], tokenize=False, add_generation_prompt=False, **kwargs)
-        if image_token:
-            prefix = prefix.replace(image_token, image_token.replace("<", "< "))
+        # Exclude all new tool results: consecutive results share one template
+        # message block, so slicing off only the last result changes its closing boundary.
+        prefix = state.processor.apply_chat_template(
+            chat[:len(session.last_messages) + 1], tokenize=False, add_generation_prompt=False, **kwargs
+        )
+        for token in media_tokens:
+            prefix = prefix.replace(token, token.replace("<", "< "))
         # The suffix slice below is only sound when the prior turns render the same in `full` and
         # `prefix`. A template can instead rewrite history in place — e.g. Qwen3 re-renders a prior
         # assistant turn WITHOUT its <think> block once a newer user query follows — and the slice
@@ -385,7 +391,7 @@ async def _run_turn(state: ChatServerState, session: _Session, body: dict) -> tu
         # user/tool turn + generation prompt (committed as masked feedback -> token-exact segment).
         traj = session.trajectories[-1]
         delta_text = full if append_finalization else full[len(prefix) :]
-        new_messages = messages[len(session.last_messages) + 1:] if append_finalization else messages[-1:]
+        new_messages = messages[len(session.last_messages) + 1:]
         new_pil = [image for m in new_messages for image in _content_to_text_and_images(m.get("content"))[1]]
         delta_ids = await loop.run_in_executor(
             _TOKENIZE_EXECUTOR, _tokenize_feedback, state.processor, delta_text, new_pil, traj, state.max_length
