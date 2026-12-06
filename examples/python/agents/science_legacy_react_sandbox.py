@@ -17,6 +17,7 @@ import json
 import os
 import re
 import sys
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 import torch
@@ -39,7 +40,7 @@ for path in (SCIENCE_AGENT_ROOT, INFERENCE_ROOT):
 from science_agent.eval.answer_extraction import find_boxed_spans, select_hle_candidate
 
 from react_agent_openai_api_tools import MultiTurnReactAgent  # noqa: E402
-from sandbox_gateway import sandbox_run_scope  # noqa: E402
+from sandbox_gateway import sandbox_run_scope, shared_sandbox_run  # noqa: E402
 from judge_client import judge_answer, science_answer_judge_messages  # noqa: E402
 
 
@@ -82,6 +83,17 @@ class ScienceLegacyReactAgent(ChatAgent):
         # process-global OPENAI_API_BASE/API_KEY.
         sample = ctx.label if isinstance(ctx.label, dict) else {}
         reference = _text(sample.get("answer", "") if sample else ctx.label)
+        data_type = sample.get("data_type", "science_qa")
+        if data_type not in {"science_qa", "bixbench"}:
+            raise ValueError(f"Unsupported science data_type: {data_type}")
+        rule = sample.get("judge", {}) if data_type == "bixbench" else {}
+        if data_type == "bixbench":
+            if os.environ.get("PYTHON_SESSION_BACKEND") != "gateway_sandbox":
+                raise ValueError("BixBench requires PYTHON_SESSION_BACKEND=gateway_sandbox")
+            if not sample.get("input_files"):
+                raise ValueError("BixBench requires input_files")
+            if rule.get("type") not in {"range", "exact", "p_value_upper_bound", "llm"}:
+                raise ValueError("BixBench requires an explicit supported judge type")
         model_path = os.environ.get("SCIENCE_AGENT_MODEL_PATH", ctx.model_name)
         llm_cfg = {
             "model": model_path,
@@ -104,6 +116,19 @@ class ScienceLegacyReactAgent(ChatAgent):
         agent._get_api_base = lambda: ctx.base_url
         agent._get_api_key = lambda: ctx.api_key
         agent._molt_append_finalization = True
+        if data_type == "bixbench":
+            original_finalization = agent._build_forced_finalization_user_message
+
+            def bixbench_finalization(question, reason):
+                message = original_finalization(question, reason)
+                message["content"] += (
+                    "\nFor this data-analysis task, place explanations and citations before the final answer block. "
+                    "End with <answer>\nFinal Answer:\n\\boxed{your single final value, ratio, category, or brief conclusion}\n</answer>. "
+                    "Replace the placeholder with the computed answer; do not put reasoning in the box."
+                )
+                return message
+
+            agent._build_forced_finalization_user_message = bixbench_finalization
         task = {
             "item": {
                 "id": os.environ.get("SCIENCE_ITEM_ID", "molt-science"),
@@ -119,7 +144,14 @@ class ScienceLegacyReactAgent(ChatAgent):
         if sample.get("id") or sample.get("question_id"):
             task["item"]["id"] = str(sample.get("id") or sample["question_id"])
         task["item"].update({k: v for k, v in sample.items() if k not in task["item"]})
-        agent_task = asyncio.create_task(asyncio.to_thread(agent._run, task, ctx.model_name))
+        # Keep preparation and tool execution in the same scoped thread; cancellation
+        # must not delete the Sandbox while an upload is still in progress.
+        def run_prepared():
+            if data_type == "bixbench":
+                shared_sandbox_run().prepare_input_files(sample["input_files"])
+            return agent._run(task, ctx.model_name)
+
+        agent_task = asyncio.create_task(asyncio.to_thread(run_prepared))
         try:
             result = await asyncio.shield(agent_task)
         except asyncio.CancelledError:
@@ -132,6 +164,8 @@ class ScienceLegacyReactAgent(ChatAgent):
         amo_protocol = os.environ.get("SCIENCE_AGENT_EVAL_BENCHMARK", "") in {"amobench", "imo_answerbench"}
         fso_protocol = os.environ.get("SCIENCE_AGENT_EVAL_BENCHMARK", "") == "fso"
         next_protocol = os.environ.get("SCIENCE_AGENT_NEXT_HLE_EVAL_PROTOCOL", "0").lower() in {"1", "true", "yes"}
+        if data_type == "bixbench":
+            next_protocol = True
         prediction = _extract_hle_candidate(raw_prediction) if next_protocol else raw_prediction
         if os.environ.get("SCIENCE_AGENT_EVAL_BENCHMARK", "") == "cmt_benchmark":
             prediction = raw_prediction.rsplit("</think>", 1)[-1].strip()
@@ -163,6 +197,9 @@ class ScienceLegacyReactAgent(ChatAgent):
         if budget_exhausted and prediction_empty:
             termination = "trajectory budget exhausted without valid final answer"
         truncation_info = {
+            "science_data_type": data_type,
+            "science_input_files": torch.tensor(float(len(sample.get("input_files", []))) if data_type == "bixbench" else 0.0, dtype=torch.float32),
+            "science_input_bytes": torch.tensor(float(sum(f["bytes"] for f in sample.get("input_files", []))) if data_type == "bixbench" else 0.0, dtype=torch.float32),
             "science_generation_truncated": torch.tensor(float(generation_truncated), dtype=torch.float32),
             "science_trajectory_budget_exhausted": torch.tensor(float(budget_exhausted), dtype=torch.float32),
             "science_final_answer_valid": torch.tensor(float(not prediction_empty), dtype=torch.float32),
@@ -192,7 +229,53 @@ class ScienceLegacyReactAgent(ChatAgent):
                     "science_messages": json.dumps(result.get("messages", []) if isinstance(result, dict) else [], ensure_ascii=False, default=str),
                 },
             )
-        reward_mode = os.environ.get("SCIENCE_AGENT_REWARD_MODE", "judge").strip().lower()
+        if data_type == "bixbench" and rule["type"] != "llm":
+            spans = find_boxed_spans(prediction)
+            candidate = spans[0].content if len(spans) == 1 else prediction
+            values = []
+            for value in (candidate, reference):
+                text = value.strip().casefold().replace("−", "-").replace(r"\%", "%")
+                for unit in rule.get("unit_suffixes", []):
+                    if text.endswith(unit.casefold()):
+                        text = text[:-len(unit)].rstrip().removesuffix(r"\,").removesuffix(r"\;").rstrip()
+                        break
+                text = re.sub(r"(?<=\d),(?=\d{3}(?:\D|$))", "", text)
+                number_text = re.sub(r"^(?:p\s*)?(?:<=|=|<|≤)?\s*", "", text)
+                try:
+                    number = Decimal(number_text.removesuffix("%"))
+                    if not number.is_finite():
+                        number = None
+                except InvalidOperation:
+                    number = None
+                values.append((text, number))
+            text, number = values[0]
+            correct = False
+            if rule["type"] == "range" and number is not None:
+                correct = not re.search(r"[<>=≤≥]", text) and Decimal(rule["min"]) <= number <= Decimal(rule["max"])
+            elif rule["type"] == "p_value_upper_bound" and number is not None:
+                correct = not re.search(r"[>≥]", text) and Decimal(0) <= number <= Decimal(rule["max"])
+            elif rule["type"] == "exact":
+                expected, expected_number = values[1]
+                correct = (text == expected or (number is not None and expected_number is not None
+                    and not re.search(r"[<>=≤≥]", text) and number == expected_number
+                    and text.endswith("%") == expected.endswith("%")))
+            reward = float(correct)
+            return Result(truncated=truncated, reward=torch.tensor(reward, dtype=torch.float32),
+                score=torch.tensor(reward, dtype=torch.float32), info={
+                    **truncation_info,
+                    "science_reward_mode": "programmatic",
+                    "science_judge_backend": "local:" + rule["type"],
+                    "science_judge_score": torch.tensor(reward, dtype=torch.float32),
+                    "science_judge_valid": torch.tensor(1.0, dtype=torch.float32),
+                    "science_prediction": prediction,
+                    "science_prediction_chars": torch.tensor(float(len(prediction)), dtype=torch.float32),
+                    "science_prediction_empty": torch.tensor(0.0, dtype=torch.float32),
+                    "science_tool_calls": torch.tensor(float(sum(len(m.get("tool_calls") or [])
+                        for m in result.get("messages", []) if isinstance(m, dict))), dtype=torch.float32),
+                    "science_messages": json.dumps(result.get("messages", []), ensure_ascii=False, default=str),
+                    "science_termination": termination,
+                })
+        reward_mode = os.environ.get("SCIENCE_AGENT_REWARD_MODE", "judge").strip().lower() if data_type == "science_qa" else "judge"
         if reward_mode == "f1":
             f1 = _token_f1(prediction, reference)
             logger.warning(

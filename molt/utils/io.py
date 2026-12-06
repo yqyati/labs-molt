@@ -71,6 +71,17 @@ def write_file(path, data, *, serializer=None, append=False, start=0):
 
 
 def is_storage_full(exc):
+    # PyTorch's ZIP finalizer can mask EDQUOT/ENOSPC with "unexpected pos".
+    # Inspect the preserved exception chain, without retrying unrelated errors.
+    seen = set()
+    error = exc
+    while error is not None and id(error) not in seen:
+        seen.add(id(error))
+        if (isinstance(error, OSError) and error.errno in (errno.ENOSPC, errno.EDQUOT)) or re.search(
+            r"\[Errno (28|122)\]|no space left on device|disk quota exceeded", str(error), re.I
+        ):
+            return True
+        error = error.__cause__ if error.__cause__ is not None else error.__context__
     nested = getattr(exc, "failures", None)
     errors = [failure[0] for failure in nested.values()] if nested else [exc]
     return all(

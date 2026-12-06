@@ -73,6 +73,40 @@ class FileStorageTests(unittest.TestCase):
             self.assertEqual(result.stdout, b'next line\n')
             self.assertEqual(path.read_bytes(), b'earlier\nnext line\n')
 
+    def test_masked_quota_errors_switch_through_all_three_disks(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'primary/rollout.pt'
+            calls = []
+            def save(data, stream):
+                calls.append(stream.name)
+                stream.write(data)
+                if len(calls) < 3:
+                    try:
+                        raise OSError(errno.EDQUOT, 'Disk quota exceeded')
+                    finally:
+                        raise RuntimeError('unexpected pos 64 vs 0')
+            with patch.dict(os.environ, {'MOLT_CKPT_FALLBACK_ROOT': directory + '/second:' + directory + '/third'}):
+                saved = io.write_file(path, b'complete rollout', serializer=save)
+            self.assertEqual(len(calls), 3)
+            self.assertTrue(saved.startswith(directory + '/third/'))
+            self.assertEqual(Path(saved).read_bytes(), b'complete rollout')
+            self.assertEqual(list(Path(directory).rglob('*.tmp')), [])
+
+    def test_unrelated_zip_error_is_not_treated_as_full_disk(self):
+        self.assertFalse(io.is_storage_full(RuntimeError('unexpected pos 64 vs 0')))
+
+    def test_masked_quota_follows_explicit_cause_and_implicit_context(self):
+        for explicit in (False, True):
+            try:
+                try:
+                    raise OSError(errno.ENOSPC, 'full')
+                except OSError as cause:
+                    if explicit:
+                        raise RuntimeError('ZIP finalizer failed') from cause
+                    raise RuntimeError('ZIP finalizer failed')
+            except RuntimeError as exc:
+                self.assertTrue(io.is_storage_full(exc))
+
 
 if __name__ == '__main__':
     unittest.main()

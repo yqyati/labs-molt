@@ -1,0 +1,150 @@
+"""Exercise typed preparation and reward routing without loading a model."""
+import ast
+import asyncio
+import json
+import logging
+import os
+import re
+import sys
+import unittest
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'harness/science-agent-sandbox'))
+from science_agent.eval.answer_extraction import find_boxed_spans, select_hle_candidate
+
+
+class BixBenchAdapterTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        source = Path(__file__).resolve().parents[2] / 'examples/python/agents/science_legacy_react_sandbox.py'
+        tree = ast.parse(source.read_text())
+        nodes = [n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.ClassDef))
+                 and n.name in {'_text', '_token_f1', '_extract_hle_candidate', 'ScienceLegacyReactAgent'}]
+        self.preparer = Mock()
+        self.solver = Mock()
+        self.solver._build_forced_finalization_user_message.return_value = {'role': 'user', 'content': 'Base finalization.'}
+        self.solver._run.return_value = {'prediction': '1.52', 'messages': []}
+        self.judge = AsyncMock(return_value={
+            'judge_result': {'score': 1, 'reason': 'correct'}, 'judge_model': 'mock',
+            'judge_name': 'mock', 'judge_index': 0, 'history': [], 'judge_backend': 'direct',
+            'direct': True, 'judge_primary_error': '', 'judge_attempts': 1,
+            'judge_thinking_fallbacks': 0, 'sandbox_restarts': 0, 'judge_error': '',
+            'judge_response_summary': '', 'judge_finish_reason': 'stop', 'judge_content_chars': 10})
+        async def in_process(function, *args):
+            return function(*args)
+
+        scheduling = SimpleNamespace(create_task=asyncio.create_task, shield=asyncio.shield,
+                                     to_thread=in_process, CancelledError=asyncio.CancelledError)
+        scope = dict(asyncio=scheduling, json=json, os=os, re=re, Decimal=Decimal,
+                     InvalidOperation=InvalidOperation, SCIENCE_AGENT_ROOT=source.parent,
+                     logger=logging.getLogger(__name__), ChatAgent=object, ChatContext=object,
+                     Result=SimpleNamespace, sandbox_run_scope=lambda f: f,
+                     shared_sandbox_run=lambda: self.preparer,
+                     MultiTurnReactAgent=lambda **kw: self.solver,
+                     select_hle_candidate=select_hle_candidate,
+                     judge_answer=self.judge, science_answer_judge_messages=lambda *a: list(a),
+                     torch=SimpleNamespace(tensor=lambda n, **kw: n, float32=None),
+                     find_boxed_spans=find_boxed_spans)
+        exec(compile(ast.Module(body=nodes, type_ignores=[]), str(source), 'exec'), scope)
+        self.agent = scope['ScienceLegacyReactAgent']()
+        self.files = [{'local_path': '/data/input.csv', 'sandbox_path': '/workspace/bixbench/input.csv',
+                       'sha256': 'abc', 'bytes': 10}]
+        self.env = patch.dict(os.environ, {'PYTHON_SESSION_BACKEND': 'gateway_sandbox',
+            'SCIENCE_AGENT_NEXT_HLE_EVAL_PROTOCOL': '0', 'SCIENCE_AGENT_REWARD_MODE': 'judge',
+            'SCIENCE_AGENT_EVAL_BENCHMARK': ''})
+        self.env.start()
+        self.addCleanup(self.env.stop)
+
+    async def run_case(self, prediction, judge, reference='(1.50,1.54)', **fields):
+        self.solver._run.return_value = {'prediction': prediction, 'messages': []}
+        label = dict(data_type='bixbench', input_files=self.files, judge=judge, answer=reference)
+        label.update(fields)
+        ctx = SimpleNamespace(label=label, prompt='Compute from the supplied files.', messages=[],
+                              sampling_params=SimpleNamespace(), model_name='mock', base_url='mock', api_key='test')
+        return await self.agent.run(ctx)
+
+    async def test_range_is_local_and_prepared_before_generation(self):
+        rule = dict(type='range', min='1.50', max='1.54')
+        for value, expected in [('1.52', 1), (r'\boxed{1.52}', 1), ('1.50', 1),
+                                ('1.55', 0), ('NaN', 0), ('Infinity', 0),
+                                ('1.52 or 20', 0), ('<1.52', 0), ('(1.50,1.54)', 0)]:
+            with self.subTest(value=value):
+                result = await self.run_case(value, rule)
+                self.assertEqual(result.reward, expected)
+                self.assertEqual(result.info['science_judge_backend'], 'local:range')
+        self.judge.assert_not_awaited()
+        self.preparer.prepare_input_files.assert_called_with(self.files)
+        self.assertNotIn('1.50', self.solver._run.call_args.args[0]['item']['question'])
+
+    async def test_standard_final_block_extracted_by_real_harness(self):
+        source = Path(__file__).resolve().parents[3] / 'harness/science-agent-sandbox/tests/test_terminal_answer_extraction.py'
+        import runpy
+        extract = runpy.run_path(str(source))['namespace']['Extractor']()._extract_terminal_answer
+        raw = 'Calculation outside the block.\n<answer>\nFinal Answer:\n\\boxed{1.52}\n</answer>'
+        prediction = extract(raw)
+        result = await self.run_case(prediction, dict(type='range', min='1.50', max='1.54'))
+        self.assertEqual(result.reward, 1)
+        self.judge.assert_not_awaited()
+
+    async def test_declared_unit_is_accepted_but_wrong_units_fail(self):
+        rule = dict(type='range', min='184000', max='185000',
+                    unit_suffixes=['mm²', 'mm^2', 'mm2', r'\mathrm{mm}^2', r'\text{mm}^2'])
+        for value, expected in [('184500', 1), ('184500 mm²', 1),
+                                (r'184500\,\mathrm{mm}^2', 1), ('184500 cm²', 0)]:
+            with self.subTest(value=value):
+                self.assertEqual((await self.run_case(value, rule)).reward, expected)
+
+    async def test_bixbench_forced_finalization_keeps_single_answer_contract(self):
+        await self.run_case('1.52', dict(type='range', min='1.50', max='1.54'))
+        message = self.solver._build_forced_finalization_user_message('question', 'budget')
+        self.assertIn('Base finalization.', message['content'])
+        self.assertIn('<answer>\nFinal Answer:\n\\boxed{', message['content'])
+        self.assertIn('do not put reasoning in the box', message['content'])
+
+    async def test_exact_numeric_percent_and_category(self):
+        for value, reference, expected in [('4550', '4,550', 1), ('7.29e7', '7.29E+07', 1),
+            ('82001', '82000', 0), ('cdkn1a', 'CDKN1A', 1), ('CDKN1A or TP53', 'CDKN1A', 0),
+            ('28%', '28%', 1), ('28', '28%', 0), ('0.28', '28%', 0), ('5:1', '5:1', 1)]:
+            with self.subTest(value=value, reference=reference):
+                self.assertEqual((await self.run_case(value, {'type': 'exact'}, reference)).reward, expected)
+        self.judge.assert_not_awaited()
+
+    async def test_p_value_bound_rejects_weaker_claims(self):
+        rule = {'type': 'p_value_upper_bound', 'max': '2.2e-16'}
+        for value, expected in [('p < 2.2e-16', 1), ('p <= 2.2e-16', 1), ('1e-20', 1),
+                                ('0', 1), ('p < 0.05', 0), ('> 1e-20', 0), ('-1e-20', 0)]:
+            with self.subTest(value=value):
+                self.assertEqual((await self.run_case(value, rule, 'p < 2.2e-16')).reward, expected)
+
+    async def test_qualitative_question_keeps_llm_judge(self):
+        result = await self.run_case('No significant interaction', {'type': 'llm'},
+                                     'No significant interaction effect (OR≈1.0)')
+        self.assertEqual(result.reward, 1)
+        self.judge.assert_awaited_once()
+        self.preparer.prepare_input_files.assert_called_once()
+
+    async def test_legacy_missing_type_uses_existing_judge_without_upload(self):
+        ctx = SimpleNamespace(label={'answer': 'gold'}, prompt='ordinary question', messages=[],
+            sampling_params=SimpleNamespace(), model_name='mock', base_url='mock', api_key='test')
+        self.assertEqual((await self.agent.run(ctx)).reward, 1)
+        self.preparer.prepare_input_files.assert_not_called()
+        self.judge.assert_awaited_once()
+
+    async def test_invalid_type_missing_files_and_backend_fail_before_generation(self):
+        for fields in [dict(data_type='typo'), dict(input_files=[])]:
+            with self.subTest(fields=fields), self.assertRaises(ValueError):
+                await self.run_case('1', {'type': 'exact'}, **fields)
+        with self.assertRaises(ValueError):
+            await self.run_case('1', {})
+        with patch.dict(os.environ, {'PYTHON_SESSION_BACKEND': 'local'}), self.assertRaises(ValueError):
+            await self.run_case('1', {'type': 'exact'})
+        self.solver._run.assert_not_called()
+
+    async def test_upload_failure_does_not_become_incorrect_reward(self):
+        self.preparer.prepare_input_files.side_effect = RuntimeError('checksum mismatch')
+        with self.assertRaisesRegex(RuntimeError, 'checksum mismatch'):
+            await self.run_case('1', {'type': 'exact'})
+        self.solver._run.assert_not_called()
+        self.judge.assert_not_awaited()

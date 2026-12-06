@@ -32,6 +32,7 @@ export AGENT_CONTEXT_COMPACT_THRESHOLD_TOKENS=86016
 export TRAIN_MAX_TOKENS_PER_GPU="${TRAIN_MAX_TOKENS_PER_GPU:-25000}"
 export SCIENCE_AGENT_SANDBOX_RESOURCE="${SCIENCE_AGENT_SANDBOX_RESOURCE:-10.12.111.143/ailab-ai4sgi}"
 export SCIENCE_AGENT_ROOT
+export DSH_EXECUTION_MODE="${DSH_EXECUTION_MODE:-sandbox}"
 export SCIENCE_MOLT_AGENT_PATH="${SCIENCE_MOLT_AGENT_PATH:-$REPO_ROOT/examples/python/agents/science_legacy_react_sandbox.py}"
 export TRAIN_SCRIPT="$DEEPSEEK_ROOT/molt_adapter/scripts/train_science_dsh_mixed_8gpu.sh"
 
