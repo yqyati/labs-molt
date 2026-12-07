@@ -103,6 +103,20 @@ class BixBenchAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('<answer>\nFinal Answer:\n\\boxed{', message['content'])
         self.assertIn('do not put reasoning in the box', message['content'])
 
+    async def test_legacy_bixbench_paths_are_relative_in_model_prompt(self):
+        prompt = 'Read /workspace/bixbench/input.csv with Python.'
+        message = {'role': 'user', 'content': prompt}
+        ctx = SimpleNamespace(label={'answer': '1.52', 'data_type': 'bixbench',
+            'judge': {'type': 'range', 'min': '1.50', 'max': '1.54'}, 'input_files': self.files},
+            prompt=prompt, messages=[message], sampling_params=SimpleNamespace(),
+            model_name='mock', base_url='mock', api_key='test')
+        await self.agent.run(ctx)
+        item = self.solver._run.call_args.args[0]['item']
+        self.assertEqual(item['question'], 'Read bixbench/input.csv with Python.')
+        self.assertEqual(item['messages'][0]['content'], item['question'])
+        self.assertEqual(message['content'], prompt)
+        self.preparer.prepare_input_files.assert_called_once_with(self.files)
+
     async def test_exact_numeric_percent_and_category(self):
         for value, reference, expected in [('4550', '4,550', 1), ('7.29e7', '7.29E+07', 1),
             ('82001', '82000', 0), ('cdkn1a', 'CDKN1A', 1), ('CDKN1A or TP53', 'CDKN1A', 0),

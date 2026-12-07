@@ -144,6 +144,14 @@ class ScienceLegacyReactAgent(ChatAgent):
         if sample.get("id") or sample.get("question_id"):
             task["item"]["id"] = str(sample.get("id") or sample["question_id"])
         task["item"].update({k: v for k, v in sample.items() if k not in task["item"]})
+        if data_type == "bixbench":
+            # Uploads use absolute paths; Python runs in /workspace and permits relative paths.
+            task["item"]["question"] = task["item"]["question"].replace("/workspace/bixbench/", "bixbench/")
+            task["item"]["messages"] = [
+                dict(message, content=message["content"].replace("/workspace/bixbench/", "bixbench/"))
+                if isinstance(message.get("content"), str) else message
+                for message in task["item"]["messages"]
+            ]
         # Keep preparation and tool execution in the same scoped thread; cancellation
         # must not delete the Sandbox while an upload is still in progress.
         def run_prepared():

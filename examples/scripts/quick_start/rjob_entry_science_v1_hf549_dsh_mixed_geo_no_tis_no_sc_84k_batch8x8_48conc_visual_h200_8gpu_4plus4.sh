@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Science V1 RL with a fixed per-question Science/DSH harness split.
-# Starts from the original SFT479 base: 84k context, 8x8 rollouts, 48 concurrent,
-# 4 actor GPUs + 4 vLLM GPUs, and HF checkpoints every 50 steps.
+# Starts from the ExoMind base: 84k context, 8x8 rollouts, 48 concurrent,
+# 4 actor GPUs + 4 vLLM GPUs, and HF checkpoints every 100 steps.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -14,7 +14,7 @@ SCI_RESEARCH_ROOT="${SCI_RESEARCH_ROOT:-$GPFS2_ROOT/scientific_reasoning_and_res
 SCIENCE_AGENT_ROOT="${SCIENCE_AGENT_ROOT:-$YANGQINGYU_MOUNT_ROOT/workspace/harness/science-agent-sandbox}"
 DEEPSEEK_ROOT="${DSH_ROOT:-$YANGQINGYU_MOUNT_ROOT/workspace/harness/deepseek-harness}"
 
-export MODEL_PATH="${MODEL_PATH:-$SCI_RESEARCH_ROOT/yangqingyu/model/qwen35_sft479_nemo_moe_visual}"
+export MODEL_PATH="${MODEL_PATH:-$SCI_RESEARCH_ROOT/science_model/tool_models/hf_models/p1_rollout1_kimi2.6_subset_kimi_prompt_sft_qwen3.5_35b-0511-201941}"
 export DATASET="${DATASET:-$SCI_RESEARCH_ROOT/yangqingyu/rft/molt_science_legacy/train.jsonl}"
 export SCIENCE_DATASET="${SCIENCE_DATASET:-$DATASET}"
 export SCIENCE_LABEL_KEY="${SCIENCE_LABEL_KEY:-science_item}"
@@ -36,12 +36,12 @@ export DSH_EXECUTION_MODE="${DSH_EXECUTION_MODE:-sandbox}"
 export SCIENCE_MOLT_AGENT_PATH="${SCIENCE_MOLT_AGENT_PATH:-$REPO_ROOT/examples/python/agents/science_legacy_react_sandbox.py}"
 export TRAIN_SCRIPT="$DEEPSEEK_ROOT/molt_adapter/scripts/train_science_dsh_mixed_8gpu.sh"
 
-export RJOB_NAME="${RJOB_NAME:-science-v1-sft479-dsh-mixed-geo-84k-bs8x8-48conc-visual-8gpu}"
-export RUN_NAME="${RUN_NAME:-science_v1_sft479_dsh_mixed_geo_no_tis_no_sc_84k_batch8x8_48conc_visual_8gpu_4plus4_$(date +%Y%m%d_%H%M%S)}"
+export RJOB_NAME="${RJOB_NAME:-science-v1-exomind-dsh-mixed-geo-84k-bs8x8-48conc-visual-8gpu}"
+export RUN_NAME="${RUN_NAME:-science_v1_exomind_dsh_mixed_geo_no_tis_no_sc_84k_batch8x8_48conc_visual_8gpu_4plus4_$(date +%Y%m%d_%H%M%S)}"
 export RUN_ROOT="${RUN_ROOT:-$GPFS1_USER_ROOT/workspace/labs-molt/runs/$RUN_NAME}"
 export MIXED_DATASET="${MIXED_DATASET:-$DEEPSEEK_ROOT/data/mixed/$RUN_NAME.jsonl}"
 export DSH_FRACTION="${DSH_FRACTION:-0.5}" MIXED_DATA_SEED="${MIXED_DATA_SEED:-1}"
-export SAVE_STEPS="${SAVE_STEPS:-50}"
+export SAVE_STEPS="${SAVE_STEPS:-100}"
 
 exec bash "$SCRIPT_DIR/rjob_entry_science_legacy_react_h200_8gpu_4plus4.sh" \
   --actor.adam.lr 1e-6 --actor.freeze_moe_router --actor.freeze_visual_encoder --actor.log_entropy \
