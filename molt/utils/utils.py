@@ -49,6 +49,9 @@ def is_vlm_model(pretrain: str) -> bool:
     from transformers import AutoConfig
 
     try:
+        # AutoModel registers model types such as qwen4_moe before config resolution.
+        import nemo_automodel._transformers.registry  # noqa: F401
+
         cfg = AutoConfig.from_pretrained(pretrain, trust_remote_code=True)
         return hasattr(cfg, "vision_config")
     except Exception:

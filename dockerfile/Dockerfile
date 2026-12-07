@@ -18,10 +18,10 @@
 # architectures: the same file builds the amd64 and the arm64 image of a multi-arch tag.
 #
 # Base: OFFICIAL Docker Hub nvidia/cuda:13.0.2-cudnn-devel-ubuntu24.04 (multi-arch; CUDA 13.0
-#   toolkit + cuDNN 9, Ubuntu 24.04) plus Ubuntu's python 3.12 and the cu130 torch 2.13.0 trio from
-#   download.pytorch.org, which ships x86_64 and aarch64 wheels. (pytorch/pytorch:2.13.0-cuda13.0-
+#   toolkit + cuDNN 9, Ubuntu 24.04) plus Ubuntu's python 3.12 and torch 2.14.0+cu130 from
+#   download.pytorch.org, which ships x86_64 and aarch64 wheels. (pytorch/pytorch:2.14.0-cuda13.0-
 #   cudnn9-devel carries the same torch but publishes no arm64 manifest.)
-#   torch 2.13.0+cu130 matches vLLM 0.27–0.30's hard torch==2.13.0 pin — NO torch swap. The whole
+#   torch 2.14.0+cu130 matches the vLLM commit's hard torch==2.14.0 pin — NO torch swap. The whole
 #   source stack (TE / flash-attn / mamba / DeepEP) is compiled against this torch, so the torch
 #   version and vLLM must stay in lockstep.
 #
@@ -65,7 +65,6 @@ ARG SITE=/usr/local/lib/python3.12/dist-packages
 ARG ARCH_LIST="8.0 9.0 10.0"
 ARG NVTE_CUDA_ARCHS="80;90;100"
 ARG DEEPEP_ARCH_LIST="9.0 10.0"
-ARG COMPILE_JOBS=2
 
 # torch's bundled nvidia-*-cu13 wheels hold cudnn.h / nccl.h / cublas etc. The bare base
 # has no system NCCL/cuDNN dev headers, so every --no-build-isolation source build (TE,
@@ -89,11 +88,13 @@ RUN ln -snf /usr/share/zoneinfo/Etc/UTC /etc/localtime && echo Etc/UTC > /etc/ti
         pkg-config cython3 cmake ninja-build && \
     rm -rf /var/lib/apt/lists/*
 
-# --- torch trio (cu130 wheels, both architectures) -------------------------------
+# --- torch trio (cu130 torch, both architectures) --------------------------------
 # Debian's pip/setuptools/wheel carry no RECORD and cannot be upgraded in place, so current ones are
-# layered over them. The trio is pinned to exactly what vLLM 0.29.0 requires.
+# layered over them. The trio is pinned to exactly what the vLLM commit below requires: torch from the
+# cu130 index (its +cu130 build outranks PyPI's), torchvision 0.29.2 and torchaudio 2.11.1 from PyPI,
+# the only place they are published (one wheel per architecture for every python).
 RUN python -m pip install --ignore-installed pip setuptools wheel && \
-    python -m pip install torch==2.13.0 torchvision==0.28.0 torchaudio==2.11.0 --index-url https://download.pytorch.org/whl/cu130
+    python -m pip install torch==2.14.0 torchvision==0.29.2 torchaudio==2.11.1 --extra-index-url https://download.pytorch.org/whl/cu130
 
 # --- pip tooling + source-build deps + dion -------------------------------------
 # --no-build-isolation builds use the system python, so their build + runtime deps must
@@ -102,55 +103,61 @@ RUN python -m pip install --ignore-installed pip setuptools wheel && \
 # Pin the base torch trio up-front so no later install can swap it — esp. dion's transitive
 # deps (gram-newton-schulz->nvidia-cutlass-dsl, quack-kernels->torch-c-dlpack-ext) which can
 # otherwise pull a generic torch and poison the stack.
-RUN T=$(python -c "import torch; print(torch.__version__)") && \
-    TV=$(python -c "import torchvision; print(torchvision.__version__)") && \
-    TA=$(python -c "import torchaudio; print(torchaudio.__version__)") && \
-    printf 'torch==%s\ntorchvision==%s\ntorchaudio==%s\n' "$T" "$TV" "$TA" > /opt/torch-pin.txt && \
+# The pins are the installed distribution versions: PyPI's torchvision / torchaudio report a +cu local
+# version in __version__ that their wheels do not carry, and pip finds nothing to match such a pin.
+RUN python -c "from importlib.metadata import version; print(*(f'{p}=={version(p)}' for p in ('torch', 'torchvision', 'torchaudio')), sep='\n')" \
+        > /opt/torch-pin.txt && \
     python -m pip install -c /opt/torch-pin.txt pybind11 setuptools_scm ninja cmake pydantic onnxscript onnx importlib_metadata && \
     (python -m pip uninstall -y xgboost pynvml opencv-python-headless || true) && \
     python -m pip install -c /opt/torch-pin.txt "dion @ git+https://github.com/microsoft/dion.git"
 
-# --- (a) Transformer Engine release_v2.14 (source) ------------------------------
-# --no-deps is REQUIRED (else pip hits ResolutionImpossible on torch). CPATH exposes
-# torch's bundled nvidia includes so cudnn.h / nccl.h resolve.
-RUN python -m pip install nvidia-mathdx==25.1.1 && \
+# --- (a) Transformer Engine v2.21.0 (source; AutoModel main's TE_COMMIT and build flags) ----
+# --no-deps is REQUIRED (else pip hits ResolutionImpossible on torch). CPATH exposes torch's bundled
+# cudnn / nccl / mathdx headers; nvidia/cu13/include stays out: its CUDA runtime headers shadow the
+# toolkit's and nvcc 13.0's sm_103a host stubs then fail ("__cudaLaunch passed 2 arguments").
+# TE 2.19 dropped its cudnn-frontend submodule: setup.py needs the nvidia-cudnn-frontend wheel (header-only).
+ARG TE_COMMIT=v2.21.0
+RUN python -m pip install nvidia-mathdx==25.1.1 nvidia-cudnn-frontend==1.31.0 && \
     git clone https://github.com/NVIDIA/TransformerEngine.git /opt/TransformerEngine && \
-    cd /opt/TransformerEngine && git fetch origin release_v2.14 && git checkout FETCH_HEAD && \
-    git submodule init && git submodule update && \
-    CPATH="$(for d in ${SITE}/nvidia/*/include; do printf '%s:' "$d"; done)${CPATH:-}" \
-    NVTE_CUDA_ARCHS="${NVTE_CUDA_ARCHS}" NVTE_BUILD_THREADS_PER_JOB="${COMPILE_JOBS}" NVTE_BUILD_MAX_JOBS=1 MAX_JOBS=1 CMAKE_BUILD_PARALLEL_LEVEL=1 NINJAFLAGS=-j1 \
+    cd /opt/TransformerEngine && git fetch origin "${TE_COMMIT}" && git checkout FETCH_HEAD && \
+    git submodule update --init --recursive && \
+    CPATH="$(for d in ${SITE}/nvidia/*/include; do case "$d" in */cu13/include) ;; *) printf '%s:' "$d";; esac; done)${CPATH:-}" \
+    NVTE_FRAMEWORK=pytorch NVTE_RELEASE_BUILD=0 NVTE_BUILD_METAPACKAGE=0 NVTE_WITH_NCCL_EP=0 NVTE_NO_LOCAL_VERSION=1 \
+    NVTE_CUDA_ARCHS="${NVTE_CUDA_ARCHS}" NVTE_BUILD_MAX_JOBS=8 NVTE_BUILD_THREADS_PER_JOB=8 \
         python -m pip install --no-cache-dir --no-build-isolation --no-deps -v . && \
     cd / && rm -rf /opt/TransformerEngine
 
 # --- (b) flash-attn 2.8.3 (source) ----------------------------------------------
+# torch 2.14's headers need C++20 (std::strong_ordering); the 2.8.3 tags still pass -std=c++17.
 RUN git clone https://github.com/Dao-AILab/flash-attention.git /opt/flash-attention && \
-    cd /opt/flash-attention && git checkout v2.8.3 && \
+    cd /opt/flash-attention && git checkout v2.8.3 && sed -i 's/-std=c++17/-std=c++20/g' setup.py && \
     CPATH="$(for d in ${SITE}/nvidia/*/include; do printf '%s:' "$d"; done)${CPATH:-}" \
-    FLASH_ATTENTION_FORCE_BUILD=TRUE MAX_JOBS="${COMPILE_JOBS}" NVCC_THREADS=1 TORCH_CUDA_ARCH_LIST="${ARCH_LIST}" \
+    FLASH_ATTENTION_FORCE_BUILD=TRUE MAX_JOBS=8 TORCH_CUDA_ARCH_LIST="${ARCH_LIST}" \
         python -m pip install --no-build-isolation --no-deps . && \
     cd / && rm -rf /opt/flash-attention
 
 # --- (d) causal_conv1d 1.6.2 + mamba_ssm 2.3.2.post1 (source) -------------------
 # CUDA 13 dropped cub::LaneId()/cub::CTA_SYNC(); rewrite to warp/block intrinsics before nvcc.
+# Both setup.py files pass -std=c++17, which torch 2.14's headers no longer compile under.
 RUN for repo in "https://github.com/Dao-AILab/causal-conv1d.git@v1.6.2@/opt/causal-conv1d@CAUSAL_CONV1D_FORCE_BUILD" \
                 "https://github.com/state-spaces/mamba.git@v2.3.2.post1@/opt/mamba@MAMBA_FORCE_BUILD"; do \
         url="${repo%%@*}"; rest="${repo#*@}"; tag="${rest%%@*}"; rest="${rest#*@}"; dir="${rest%%@*}"; flag="${rest#*@}"; \
-        git clone "$url" "$dir" && cd "$dir" && git checkout "$tag" && \
+        git clone "$url" "$dir" && cd "$dir" && git checkout "$tag" && sed -i 's/-std=c++17/-std=c++20/g' setup.py && \
         find csrc -type f \( -name '*.cu' -o -name '*.cuh' -o -name '*.h' -o -name '*.cpp' \) \
             -exec sed -i -e 's/cub::LaneId()/(threadIdx.x \& 31u)/g' -e 's/cub::CTA_SYNC()/__syncthreads()/g' {} + && \
         CPATH="$(for d in ${SITE}/nvidia/*/include; do printf '%s:' "$d"; done)${CPATH:-}" \
-        env "${flag}=TRUE" MAX_JOBS="${COMPILE_JOBS}" TORCH_CUDA_ARCH_LIST="${ARCH_LIST}" \
+        env "${flag}=TRUE" MAX_JOBS=8 TORCH_CUDA_ARCH_LIST="${ARCH_LIST}" \
             python -m pip install --no-build-isolation --no-deps . && cd /; \
     done && rm -rf /opt/causal-conv1d /opt/mamba
 
-# --- (c) DeepEP — AutoModel automodel_dep recipe (NVIDIA-NeMo/Automodel PR#2614, #2678) -
-# Build DeepEP at commit 42144303 (== 17cfb817 + DeepEP #638) against the NVSHMEM wheel
-# (3.6.5). #638 pads the HybridEP max_num_of_tokens_per_rank up to the combine-kernel chunk
-# size, so a per-rank token count not a multiple of 64 (e.g. 672) no longer fails the
-# combine-kernel static_assert (MAX_NUM_OF_TOKENS_PER_RANK % NUM_OF_TOKENS_PER_CHUNK == 0).
-# The NVSHMEM wheel (3.6.5) MATCHES the
-# apt rdma-core/libibverbs runtime (the prior 3.4.5-vs-source-rdma-core mismatch made
-# the cross-node EP>8 / EP16 internode IBGDA transport fail to init -> dispatch hang).
+# --- (c) DeepEP — AutoModel automodel_dep recipe (NVIDIA-NeMo/Automodel docker/Dockerfile) -----------
+# Same DeepEP commit and patch as the AutoModel pin: its HybridEP dispatcher (fused_a2a.py, molt's default
+# MOLT_MOE_DISPATCHER) is tested against this commit, which carries the HybridEP fixes (overflow flag
+# zero-init, ragged dispatch, C++ standard inherited from torch; #638's padding of max_num_of_tokens_per_rank
+# to the combine-kernel chunk size is included). deepep.patch is AutoModel's: CUDA 13 CCCL include dir,
+# nvidia-ml-py, and the NVSHMEM >= 3.5.19 RC-QP layout of the 3.6.5 wheel built against here.
+# The NVSHMEM wheel (3.6.5) MATCHES the apt rdma-core/libibverbs runtime (the prior 3.4.5-vs-source-rdma-core
+# mismatch made the cross-node EP>8 / EP16 internode IBGDA transport fail to init -> dispatch hang).
 # RDMA_CORE_HOME is symlinked to the system (apt) install so build==runtime libibverbs,
 # plus the libnvshmem_host.so->.so.3 + libmlx5.so->.so.1 symlinks DeepEP's fabric-handle
 # ops require. nvshmem cu13.
@@ -164,20 +171,23 @@ RUN apt-get update && apt-get install -y --allow-change-held-packages rdma-core 
     ln -sfn /usr/lib/${ARCH_LIB} ${RDMA_CORE_HOME}/lib && \
     git clone https://github.com/deepseek-ai/DeepEP.git /opt/DeepEP && \
     cd /opt/DeepEP && \
-    git fetch origin 42144303752422ade37f24bca9e2dde12df70e09 && git checkout FETCH_HEAD && \
+    git fetch origin 96e3d1fc77be942438673e88b07be21d454af8a9 && git checkout FETCH_HEAD && \
     patch -p1 < /opt/deepep.patch && \
     python -m pip install --no-cache-dir nvidia-nvshmem-cu13==3.6.5 && \
     NVSHMEM_LIB_PATH=$(pip show nvidia-nvshmem-cu13 | grep "Location:" | cut -d' ' -f2)/nvidia/nvshmem/lib && \
     ln -sf ${NVSHMEM_LIB_PATH}/libnvshmem_host.so.3 ${NVSHMEM_LIB_PATH}/libnvshmem_host.so && \
     env RDMA_CORE_HOME=${RDMA_CORE_HOME} HYBRID_EP_MULTINODE=1 \
         LD_LIBRARY_PATH=/usr/local/cuda/lib64/:${LD_LIBRARY_PATH:-} \
-        TORCH_CUDA_ARCH_LIST="${DEEPEP_ARCH_LIST}" MAX_JOBS="${COMPILE_JOBS}" \
+        CPLUS_INCLUDE_PATH=/usr/local/cuda/include/cccl TORCH_CUDA_ARCH_LIST="${DEEPEP_ARCH_LIST}" MAX_JOBS=8 \
         python -m pip install --no-cache-dir --no-build-isolation -v . && \
     apt-get purge -y libnvidia-ml-dev && apt-get autoremove -y && \
     rm -rf /var/lib/apt/lists/* /opt/deepep.patch && cd / && rm -rf /opt/DeepEP
 # RDMA_CORE_HOME=/opt/rdma-core/build symlinks to the system (apt) rdma-core at runtime.
 
-# --- (e) vLLM 0.29.0 (cu130) ----------------------------------------------------
+# --- (e) vLLM main at VLLM_COMMIT (cu130) ----------------------------------------
+# A main-branch commit, installed from vLLM's per-commit wheel index, https://wheels.vllm.ai/<full commit
+# hash>, which serves both architectures; VLLM_VERSION is that wheel's version. The exact version pin is
+# what lets pip take a pre-release; --pre would open every dependency to pre-releases too.
 # Pin the base cu130 torch trio via a constraints file so pip can never swap it; let pip
 # pull vLLM's cu13 kernel deps (flashinfer-cu13, nvidia-cutlass-dsl, etc.).
 # vllm[audio] (not bare vllm): the official Nemotron-Omni GA model carries a Parakeet
@@ -186,7 +196,9 @@ RUN apt-get update && apt-get install -y --allow-change-held-packages rdma-core 
 # vision-only RL and the encoder is frozen — but the weights must load. Torch-pinned so the
 # [audio] extra (librosa/soundfile; torchaudio already in base) can't swap the torch trio.
 # Baking it here removes the per-run, per-node rl_omni3 MOLT_INSTALL_AUDIO install.
-RUN python -m pip install -c /opt/torch-pin.txt "vllm[audio]==0.30.0"
+ARG VLLM_COMMIT=8a2b2f0de14ca4c3f4c8d1ce71ef0493c8d4a3a1
+ARG VLLM_VERSION=0.35.0rc1.dev354+g8a2b2f0de
+RUN python -m pip install -c /opt/torch-pin.txt --extra-index-url "https://wheels.vllm.ai/${VLLM_COMMIT}" "vllm[audio]==${VLLM_VERSION}"
 
 # --- VLM modeling-code runtime deps + molt requirements + fla -----------
 # setup.py resolves requirements.txt plus the AutoModel source selected by MOLT_AUTOMODEL (upstream,
@@ -196,6 +208,9 @@ RUN python -m pip install -c /opt/torch-pin.txt "vllm[audio]==0.30.0"
 # swapping torch/the source-built stack. (--no-deps here would skip multiprocess -> SFT crash.)
 # AutoModel is baked in, so the image is self-contained (Docker Hub); the runtime PYTHONPATH
 # sibling-checkout override (above) takes precedence over this baked copy.
+# fla 0.5.2 is AutoModel's pin (>=0.5.2,<0.6; its context-parallel launches target 0.5.x). torch 2.14 ships Triton 3.8,
+# which accepts fla's autotune keys as they are; under Triton 3.9 AutoModel patches one of them
+# (docker/common/fla-autotune-keys.patch) -- carry that patch here when the torch pin brings Triton 3.9.
 # transformers is deliberately NOT pinned anywhere in this repo: AutoModel's exact pin wins here
 # (vLLM only sets a floor), so its validated transformers version travels with the AutoModel bump.
 ARG INSTALL_TEST_DEPS=0
@@ -207,8 +222,8 @@ RUN if [ "$INSTALL_TEST_DEPS" = "1" ]; then python -m pip install coverage pytes
         grep -ivE '^[[:space:]]*(dion|vllm|torch|torchvision|torchaudio|transformer[-_]engine|flash[-_]attn|flash[-_]linear[-_]attention|fla([-_]core)?|mamba[-_]ssm|causal[-_]conv1d|deep[-_]ep|ray)([=<>!~ ]|$)' \
         > /tmp/req.txt && cd / && \
     python -m pip install -c /opt/torch-pin.txt -r /tmp/req.txt && \
-    python -m pip install "ray[default]==2.55.0" && \
-    python -m pip install --no-cache-dir --no-deps "flash-linear-attention==0.4.2" "fla-core==0.4.2" && \
+    python -m pip install "ray[default]==2.59.0" && \
+    python -m pip install --no-cache-dir --no-deps "flash-linear-attention==0.5.2" "fla-core==0.5.2" && \
     python -c "import importlib.util as u; assert u.find_spec('fla.ops.cp') and u.find_spec('fla.modules.convolution') and u.find_spec('fla.ops.gated_delta_rule'), 'fla CP ops missing'" && \
     rm -rf /tmp/molt /tmp/req.txt
 
@@ -217,18 +232,17 @@ RUN if [ "$INSTALL_TEST_DEPS" = "1" ]; then python -m pip install coverage pytes
 # real keys with the -1 sentinel, which causal top-k always produces. vLLM 0.28+ hard-pins
 # tilelang==0.1.12; this step deliberately downgrades it back (pip warns) — 0.1.12 is
 # unvalidated for the DSA backward, so keep this step AFTER the vLLM install.
-RUN python -m pip install --no-cache-dir "tilelang==0.1.11" "tile-kernels==1.0.0" "apache-tvm-ffi<=0.1.11"
+RUN python -m pip install --no-cache-dir "tilelang==0.1.12" "tile-kernels==1.0.0" "apache-tvm-ffi<=0.1.11"
 # Keep the kernel JIT cache under the bind-mounted /root/.cache; the default ~/.tilelang
 # is container-local, so every job would recompile the DSA kernels from scratch.
 ENV TILELANG_CACHE_DIR=/root/.cache/tilelang
 
-# vLLM pins nvidia-cutlass-dsl (0.28/0.29 -> 4.6.2); the cutlass.cute DSL API moves between
-# releases, and the quack-kernels that dion pulls can lag it and then AttributeError at
-# import, taking `import mamba_ssm` (mamba3 -> quack) down with it. Pin quack to the
-# 4.6.2-compatible 0.6.4 (AutoModel pins the same version since 67393519).
-# -c reuses the torch-trio pin from build start + cutlass 4.6.2 so this can't perturb the stack.
-RUN { cat /opt/torch-pin.txt; echo 'nvidia-cutlass-dsl==4.6.2'; } > /tmp/pin.txt && \
-    python -m pip install -c /tmp/pin.txt "quack-kernels==0.6.4" && rm -f /tmp/pin.txt
+# vLLM pins nvidia-cutlass-dsl 4.8.0 and quack-kernels 0.6.5, and the AutoModel pin now asks for the same pair, so
+# this step changes nothing today. It stays because the failure it guards is GPU-only: when AutoModel's metadata
+# asked for quack 0.6.4 (cutlass 4.6.2), that DSL under vLLM's CuTe router GEMM failed MLIR verification at engine
+# warmup on Hopper/Blackwell ("nvvm.mbarrier.arrive op operand count"). The runtime wins. -c keeps the torch trio.
+RUN { cat /opt/torch-pin.txt; echo 'nvidia-cutlass-dsl==4.8.0'; } > /tmp/pin.txt && \
+    python -m pip install -c /tmp/pin.txt "nvidia-cutlass-dsl[cu13]==4.8.0" "quack-kernels==0.6.5" && rm -f /tmp/pin.txt
 
 # --- restore DeepEP's NVSHMEM ABI ----------------------------------------------
 # DeepEP (step c) built deep_ep_cpp.so against nvidia-nvshmem-cu13==3.6.5, but vLLM's dep set

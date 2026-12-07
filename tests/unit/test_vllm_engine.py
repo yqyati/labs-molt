@@ -15,8 +15,13 @@
 
 import inspect
 import sys
+import asyncio
 from dataclasses import dataclass
 from types import ModuleType
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
 
 
 def _install_vllm_test_stub():
@@ -118,6 +123,36 @@ def test_filter_vllm_engine_kwargs_keeps_disable_custom_all_reduce(monkeypatch):
     filtered = vllm_engine._filter_vllm_engine_kwargs({"model": "m", "disable_custom_all_reduce": True})
 
     assert filtered == {"model": "m", "disable_custom_all_reduce": True}
+
+
+def test_missing_weight_transfer_support_is_not_silently_filtered(monkeypatch):
+    @dataclass
+    class FakeAsyncEngineArgs:
+        model: str
+
+    monkeypatch.setattr(vllm_engine.vllm, "AsyncEngineArgs", FakeAsyncEngineArgs)
+    with pytest.raises(RuntimeError, match="weight_transfer_config"):
+        vllm_engine._filter_vllm_engine_kwargs({"model": "m", "weight_transfer_config": {"backend": "nccl"}})
+
+
+def test_transfer_rank_offset_and_pause_guard():
+    actor_cls = getattr(vllm_engine.RolloutRayActor, "__ray_actor_class__", vllm_engine.RolloutRayActor)
+    actor = actor_cls.__new__(actor_cls)
+    actor._transfer_rank_offset = 4
+    actor.llm = SimpleNamespace(
+        init_weight_transfer_engine=AsyncMock(), is_paused=AsyncMock(return_value=False),
+        start_weight_update=AsyncMock(),
+    )
+    request = SimpleNamespace(init_info={"rank_offset": 1})
+    asyncio.run(actor.init_weight_transfer_engine(request))
+    assert request.init_info["rank_offset"] == 5
+    actor.llm.init_weight_transfer_engine.assert_awaited_once_with(request)
+    with pytest.raises(AssertionError, match="pause_generation"):
+        asyncio.run(actor.start_weight_update())
+    actor.llm.start_weight_update.assert_not_awaited()
+    actor.llm.is_paused.return_value = True
+    asyncio.run(actor.start_weight_update())
+    actor.llm.start_weight_update.assert_awaited_once()
 
 
 def test_ray_visible_device_flag_is_cuda_only():

@@ -258,6 +258,7 @@ class BaseModel(nn.Module):
         temperature: float = 1.0,
         freeze_visual_encoder: bool = False,
         freeze_moe_router: bool = False,
+        freeze_ngram_embedding: bool = False,
         use_fp32_master_weights: bool = True,
         moe_aux_loss_coef: float = 0.0,
         routing_replay: bool = False,
@@ -323,6 +324,8 @@ class BaseModel(nn.Module):
             return
 
         from molt.utils.utils import convert_to_torch_dtype, is_vlm_model
+        # Register custom configurations before the architecture and MTP checks.
+        import nemo_automodel._transformers.registry  # noqa: F401
 
         # Trainable actors keep fp32 master weights unless the architecture
         # requires compute-dtype parameters. FSDP2 handles bf16 fwd/bwd via
@@ -568,6 +571,21 @@ class BaseModel(nn.Module):
                             n_frozen += 1
             if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
                 print(f"[MoE] freeze_moe_router=True: froze {n_frozen} router param tensors")
+
+        # The frozen n-gram table is also excluded from rollout weight transfer.
+        if freeze_ngram_embedding:
+            from nemo_automodel.components.models.qwen3_8_flash_next.engram import (
+                Qwen3_8_FlashNextOwnerShardedEmbedding as NGramTable,
+            )
+
+            n_frozen = 0
+            for module in self.model.modules():
+                if isinstance(module, NGramTable):
+                    for param in module.parameters(recurse=False):
+                        param.requires_grad = False
+                        n_frozen += 1
+            if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
+                print(f"[NGram] freeze_ngram_embedding=True: froze {n_frozen} n-gram table param tensors")
 
         # https://github.com/huggingface/transformers/issues/26877
         # Use `model.generate(use_cache=True)` instead.

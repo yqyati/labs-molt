@@ -117,6 +117,7 @@ def train(args):
             enable_chunked_prefill=args.vllm.enable_chunked_prefill,
             max_num_batched_tokens=args.vllm.max_num_batched_tokens,
             async_scheduling=args.vllm.async_scheduling,
+            reload_mode=args.vllm.reload_mode,
             decode_context_parallel_size=args.vllm.decode_context_parallel_size,
             dtype=args.vllm.dtype,
             block_size=args.vllm.block_size,
@@ -364,6 +365,15 @@ if __name__ == "__main__":
         default=False,
         help="Freeze the MoE router/gate weights so routing is held fixed during training, which "
         "stabilizes MoE training and keeps the vLLM-vs-actor routing identical.",
+    )
+
+    parser.add_argument(
+        "--actor.freeze_ngram_embedding",
+        action="store_true",
+        default=False,
+        help="Freeze the n-gram embedding table of a model that has one (Qwen4-35B-A3B: 20.5B of its 56B "
+        "parameters), in the actor and the critic. It is not trained and not synced to vLLM, which keeps "
+        "the checkpoint's table.",
     )
 
     # LoRA (0 = off, full fine-tune)
@@ -694,7 +704,14 @@ if __name__ == "__main__":
         "(DeepSeek-V3-style TP8+DP4 attention -> EP32 experts). An engine spans "
         "TP*PP*DP GPUs; requires --vllm.enable_expert_parallel and the ray executor.",
     )
-    parser.add_argument("--vllm.sync_backend", type=str, default="nccl", help="trainer -> vLLM weight sync backend")
+    parser.add_argument(
+        "--vllm.sync_backend", type=str, default="nccl", choices=["nccl"],
+        help="trainer -> vLLM weight sync backend",
+    )
+    parser.add_argument(
+        "--vllm.reload_mode", type=str, default="layerwise", choices=["layerwise", "auto", "direct"],
+        help="vLLM weight reload mode; layerwise preserves checkpoint weights excluded from sync.",
+    )
     parser.add_argument("--vllm.enforce_eager", action="store_true", default=False, help="Disable CUDA graph in vLLM")
     parser.add_argument(
         "--vllm.router_policy",
@@ -932,7 +949,7 @@ if __name__ == "__main__":
         "MoE models only; supports --train.partial_rollout_enable with vLLM keep-mode pause/resume.",
     )
     # Debug / repro: dump a rollout batch and replay it train-only (skip generation) to
-    # iterate on the training+refit path in isolation; check_weight_update_equal checks every broadcast.
+    # iterate on the training+refit path in isolation; check_weight_update_equal verifies the initial sync.
     parser.add_argument(
         "--train.rollout_dump_dir",
         type=str,
@@ -949,7 +966,8 @@ if __name__ == "__main__":
         "--train.check_weight_update_equal",
         action="store_true",
         default=False,
-        help="After each vLLM weight broadcast, warn which params vLLM did NOT refresh (stale rollout weights).",
+        help="Before training, verify synced weights against checkpoint digests and check that only "
+        "frozen n-gram tables are excluded.",
     )
 
     # Eval
