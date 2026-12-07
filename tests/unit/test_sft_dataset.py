@@ -27,6 +27,7 @@ image placeholders, and what that means for `--data.max_len`.
 """
 
 from types import SimpleNamespace
+import json
 
 import pytest
 
@@ -275,6 +276,34 @@ class _Rows:
 
 
 MAX_LEN = 8
+
+
+def test_tool_trajectory_preserves_schema_reasoning_and_calls():
+    messages = [
+        {"role": "user", "content": "Find the result"},
+        {"role": "assistant", "content": "", "reasoning_content": "Search first",
+         "tool_calls": [{"type": "function", "function": {"name": "search", "arguments": {"q": "result"}}}]},
+        {"role": "tool", "content": "Found it", "tool_call_id": "call-1"},
+        {"role": "assistant", "content": "Result"},
+    ]
+    tools = [{"type": "function", "name": "search", "parameters": {"type": "object"}}]
+    ds = object.__new__(SFTDataset)
+    ds.image_key = None
+    ds.input_key, ds.output_key, ds.tool_key = "messages", None, "tools"
+    ds.expand_image_placeholder = False
+    row = ds._build_row({"messages": messages, "tools": tools})
+    assert json.loads(row["conversation"]) == messages
+    ds.rows, ds._has_images = [row], False
+
+    def render(actual_messages, **kwargs):
+        assert actual_messages == messages
+        assert kwargs == {"tools": tools, "tokenize": False, "add_generation_prompt": False}
+        return "rendered tool trajectory"
+
+    ds.text_tokenizer = SimpleNamespace(apply_chat_template=render)
+    ds._tokenize = lambda text, images: ([1, 2], None)
+    ds._loss_mask = lambda ids: [1.0, 0.0]
+    ds[0]
 
 
 def _vlm_dataset():

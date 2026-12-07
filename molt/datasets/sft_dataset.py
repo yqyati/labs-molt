@@ -166,6 +166,7 @@ class SFTDataset(Dataset):
 
         data_cfg = strategy.args.data
         self.input_key = data_cfg.input_key
+        self.tool_key = getattr(data_cfg, "tool_key", None)
         self.output_key = data_cfg.output_key
         self._maybe_override_chat_template(getattr(data_cfg, "tokenizer_chat_template", None))
 
@@ -206,7 +207,15 @@ class SFTDataset(Dataset):
         messages = self._to_messages(row)
         if messages is None:
             return {"conversation": None, "images": None}
-        return {"conversation": json.dumps(messages), "images": images if self.image_key else None}
+        result = {"conversation": json.dumps(messages), "images": images if self.image_key else None}
+        if self.tool_key:
+            tools = row[self.tool_key]
+            if isinstance(tools, str):
+                tools = json.loads(tools)
+            if not isinstance(tools, list):
+                raise ValueError("SFT tool definitions must be a list.")
+            result["tools"] = json.dumps(tools)
+        return result
 
     def _to_messages(self, row) -> Optional[List[dict]]:
         """Assemble a [{role, content}, ...] conversation, or None to drop the row.
@@ -242,7 +251,10 @@ class SFTDataset(Dataset):
         row = self.rows[idx]
         messages = json.loads(row["conversation"])
         images = row["images"] if self._has_images else None
-        text = self.text_tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=False)
+        template_kwargs = {"tools": json.loads(row["tools"])} if self.tool_key else {}
+        text = self.text_tokenizer.apply_chat_template(
+            messages, tokenize=False, add_generation_prompt=False, **template_kwargs
+        )
         token_ids, mm_inputs = self._tokenize(text, images)
         loss_mask = self._loss_mask(token_ids)
         if not any(loss_mask):

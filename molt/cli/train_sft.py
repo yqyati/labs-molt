@@ -42,6 +42,7 @@ def train(args):
         activation_checkpointing=args.model.gradient_checkpoint,
         packing_samples=args.fsdp.packing_samples,
         freeze_visual_encoder=args.model.freeze_visual_encoder,
+        freeze_ngram_embedding=args.model.freeze_ngram_embedding,
         moe_aux_loss_coef=args.model.aux_loss_coef,
         lora_dim=args.model.lora_dim,
         lora_alpha=args.model.lora_alpha,
@@ -189,6 +190,10 @@ if __name__ == "__main__":
     )
 
     # LoRA (0 = off, full fine-tune)
+    parser.add_argument(
+        "--model.freeze_ngram_embedding", action="store_true", default=False,
+        help="Freeze the n-gram embedding table when present (Qwen4).",
+    )
     parser.add_argument("--model.lora_dim", type=int, default=0, help="LoRA rank; 0 disables LoRA.")
     parser.add_argument("--model.lora_alpha", type=int, default=32, help="LoRA alpha; scale = alpha / dim.")
     parser.add_argument(
@@ -211,6 +216,7 @@ if __name__ == "__main__":
     parser.add_argument("--data.max_samples", type=int, default=1000000, help="Maximum number of samples to use")
     parser.add_argument("--data.max_len", type=int, default=2048, help="Max total sequence length (prompt + response)")
     parser.add_argument("--data.input_key", type=str, default="input", help="JSON dataset key")
+    parser.add_argument("--data.tool_key", type=str, default=None, help="Dataset column holding tool definitions.")
     parser.add_argument(
         "--data.output_key", type=str, default=None, help="Dataset column holding the assistant reply (SFT target)."
     )
