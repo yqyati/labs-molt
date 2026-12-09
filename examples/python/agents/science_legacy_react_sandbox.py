@@ -38,6 +38,7 @@ for path in (SCIENCE_AGENT_ROOT, INFERENCE_ROOT):
     if str(path) not in sys.path:
         sys.path.insert(0, str(path))
 from science_agent.eval.answer_extraction import find_boxed_spans, select_hle_candidate
+from science_agent.eval.numeric_judge import compare_numeric
 
 from react_agent_openai_api_tools import MultiTurnReactAgent  # noqa: E402
 from sandbox_gateway import sandbox_run_scope, shared_sandbox_run  # noqa: E402
@@ -87,6 +88,13 @@ class ScienceLegacyReactAgent(ChatAgent):
         if data_type not in {"science_qa", "bixbench"}:
             raise ValueError(f"Unsupported science data_type: {data_type}")
         rule = sample.get("judge", {}) if data_type == "bixbench" else {}
+        numeric = sample.get("judge", {})
+        if sample.get("source") == "SciBench" and numeric.get("type") != "numeric":
+            raise ValueError("SciBench requires a typed numeric judge; regenerate the dataset")
+        if numeric.get("type") == "numeric":
+            required = {"value", "unit", "dimension", "scale", "relative_tolerance", "absolute_tolerance"}
+            if not required <= numeric.keys():
+                raise ValueError("Incomplete numeric judge rule")
         if data_type == "bixbench":
             if os.environ.get("PYTHON_SESSION_BACKEND") != "gateway_sandbox":
                 raise ValueError("BixBench requires PYTHON_SESSION_BACKEND=gateway_sandbox")
@@ -237,6 +245,26 @@ class ScienceLegacyReactAgent(ChatAgent):
                     "science_messages": json.dumps(result.get("messages", []) if isinstance(result, dict) else [], ensure_ascii=False, default=str),
                 },
             )
+        if numeric.get("type") == "numeric":
+            spans = find_boxed_spans(prediction)
+            candidate = spans[0].content if len(spans) == 1 else prediction
+            grade = compare_numeric(candidate, numeric)
+            reward = -1.0 if grade["correct"] is None else float(grade["correct"])
+            return Result(truncated=truncated, reward=torch.tensor(reward, dtype=torch.float32),
+                score=torch.tensor(reward, dtype=torch.float32), info={
+                    **truncation_info,
+                    "science_reward_mode": "programmatic",
+                    "science_judge_backend": "local:numeric",
+                    "science_judge_valid": torch.tensor(float(grade["correct"] is not None), dtype=torch.float32),
+                    "science_judge_score": torch.tensor(reward, dtype=torch.float32),
+                    "science_judge_reason": grade["reason"],
+                    "science_numeric_comparison": json.dumps(grade),
+                    "science_prediction": prediction,
+                    "science_prediction_chars": torch.tensor(float(len(prediction)), dtype=torch.float32),
+                    "science_prediction_empty": torch.tensor(0.0, dtype=torch.float32),
+                    "science_messages": json.dumps(result.get("messages", []), ensure_ascii=False, default=str),
+                    "science_termination": termination,
+                })
         if data_type == "bixbench" and rule["type"] != "llm":
             spans = find_boxed_spans(prediction)
             candidate = spans[0].content if len(spans) == 1 else prediction

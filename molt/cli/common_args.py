@@ -71,6 +71,8 @@ def add_ckpt_args(parser, default_ckpt_path: str) -> None:
     subdir), so it is a parameter. RL defines ``--ckpt.best_metric_key`` at its
     own call site (best-checkpoint selection is RL-eval-only).
     """
+    parser.add_argument("--ckpt.save_each_episode", action="store_true",
+                        help="Save at each completed RL dataset pass, after its queued batches are trained.")
     parser.add_argument(
         "--ckpt.output_dir",
         type=str,

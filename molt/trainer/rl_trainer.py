@@ -549,8 +549,9 @@ class BaseRLTrainer:
 
         # save ckpt
         client_states = client_states or {}
-        if global_step % self.args.ckpt.save_steps == 0:
-            tag = f"global_step{global_step}"
+        completed_episode = client_states.pop("completed_episode", None)
+        if completed_episode is not None or global_step % self.args.ckpt.save_steps == 0:
+            tag = f"episode{completed_episode}_global_step{global_step}" if completed_episode is not None else f"global_step{global_step}"
             # Persist best-metric tracker on every rolling save so chain
             # successors can `restore_best_metric_tracker` from the latest
             # rolling DCP — not just from the `best_*` ckpt (which gets
@@ -815,6 +816,8 @@ class GenerateSamplesActor:
                     break
 
             pbar.close()
+            if getattr(self.args.ckpt, "save_each_episode", False):
+                self.rollout_queue.put(("episode_end", ep + 1), block=True)
 
         self.rollout_queue.put("done", block=True)
 
@@ -888,6 +891,14 @@ class TrainingActor(BaseRLTrainer):
             actor_idle_wait = time.time() - _queue_wait_t0
             if payload == "done":
                 break
+
+            if payload[0] == "episode_end":
+                client_states = dict(self._latest_client_states)
+                client_states.update(episode=payload[1], completed_episode=payload[1], global_step=global_step)
+                self.save_logs_and_checkpoints(global_step, client_states=client_states)
+                logger.info("Saved completed episode %s at global step %s", payload[1], global_step)
+                step_start_time = time.time()
+                continue
 
             if payload[0] == "eval":
                 _, eval_step, eval_metrics = payload

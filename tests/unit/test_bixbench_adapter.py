@@ -14,6 +14,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'harness/science-agent-sandbox'))
 from science_agent.eval.answer_extraction import find_boxed_spans, select_hle_candidate
+from science_agent.eval.numeric_judge import compare_numeric, numeric_rule
 
 
 class BixBenchAdapterTests(unittest.IsolatedAsyncioTestCase):
@@ -47,6 +48,7 @@ class BixBenchAdapterTests(unittest.IsolatedAsyncioTestCase):
                      judge_answer=self.judge, science_answer_judge_messages=lambda *a: list(a),
                      torch=SimpleNamespace(tensor=lambda n, **kw: n, float32=None),
                      find_boxed_spans=find_boxed_spans)
+        scope['compare_numeric'] = compare_numeric
         exec(compile(ast.Module(body=nodes, type_ignores=[]), str(source), 'exec'), scope)
         self.agent = scope['ScienceLegacyReactAgent']()
         self.files = [{'local_path': '/data/input.csv', 'sandbox_path': '/workspace/bixbench/input.csv',
@@ -145,6 +147,23 @@ class BixBenchAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.agent.run(ctx)).reward, 1)
         self.preparer.prepare_input_files.assert_not_called()
         self.judge.assert_awaited_once()
+
+    async def test_scibench_typed_rule_bypasses_api_and_converts_units(self):
+        for answer, expected in [(r'\boxed{3.2}', 1), (r'\boxed{3.2\times10^{-19}\mathrm{C}}', 1),
+                                 ('0.32 aC', 1), ('3.2 C', 0), ('3.2 or 30', -1)]:
+            self.solver._run.return_value = {'prediction': answer, 'messages': []}
+            ctx = SimpleNamespace(label={'source': 'SciBench', 'answer': '3.2',
+                'judge': numeric_rule('3.2', '10^-19 C')}, prompt='Report in10^-19 C.',
+                messages=[], sampling_params=SimpleNamespace(), model_name='mock', base_url='mock', api_key='test')
+            self.assertEqual((await self.agent.run(ctx)).reward, expected)
+        self.judge.assert_not_awaited()
+        self.preparer.prepare_input_files.assert_not_called()
+
+    async def test_scibench_missing_rule_fails_before_generation(self):
+        ctx = SimpleNamespace(label={'source': 'SciBench', 'answer': '3.2'})
+        with self.assertRaisesRegex(ValueError, 'typed numeric judge'):
+            await self.agent.run(ctx)
+        self.solver._run.assert_not_called()
 
     async def test_invalid_type_missing_files_and_backend_fail_before_generation(self):
         for fields in [dict(data_type='typo'), dict(input_files=[])]:

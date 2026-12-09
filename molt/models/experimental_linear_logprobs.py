@@ -70,6 +70,8 @@ def chunked_lm_head(model, targets, temperature, monitor_entropy):
     head = model.lm_head
     if not isinstance(head, torch.nn.Linear) or head.bias is not None:
         raise ValueError("Experimental logprobs require a bias-free torch Linear LM head")
+    if getattr(head, "logits_dtype", None) is not None or getattr(head, "logit_softcapping", None) is not None:
+        raise ValueError("Experimental logprobs require default logits dtype and no softcap")
     if getattr(model, "mtp", None) is not None:
         raise ValueError("Experimental logprobs require MTP disabled")
 
@@ -81,7 +83,7 @@ def chunked_lm_head(model, targets, temperature, monitor_entropy):
             raise ValueError("Experimental logprobs do not support tensor parallel inputs")
         if weight.shape != (model.config.text_config.vocab_size, hidden.shape[-1]):
             raise ValueError("Experimental logprobs require an unsharded full-vocabulary weight")
-        return _LinearLogprobs.apply(hidden, weight, targets, temperature, monitor_entropy)
+        return _LinearLogprobs.apply(hidden.to(weight.dtype), weight, targets, temperature, monitor_entropy)
 
     previous = head.__dict__.get("forward")
     head.forward = MethodType(forward, head)

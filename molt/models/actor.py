@@ -71,12 +71,12 @@ class Actor(BaseModel):
             if (
                 tp_mesh.size() != 1
                 or not is_automodel_custom_model(self.model)
-                or getattr(self.model.config, "model_type", None) != "qwen3_5"
+                or getattr(self.model.config, "model_type", None) not in {"qwen3_5", "qwen4_moe"}
                 or self.peft_config is not None
                 or top_ids is not None
                 or (return_entropy and not entropy_no_grad)
             ):
-                raise ValueError("Experimental linear logprobs require Qwen3.5, TP1, no score centering/entropy loss")
+                raise ValueError("Experimental linear logprobs require Qwen3.5/Qwen4, TP1, no score centering/entropy loss")
             forward_options["linear_logprobs"] = (self.temperature, return_entropy)
             if not getattr(self, "_linear_logprobs_announced", False):
                 print(f"[Attn] Experimental chunked LM-head logprobs enabled: TP=1, CP={self.cp_size}, chunk=256")
