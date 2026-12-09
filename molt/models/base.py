@@ -74,7 +74,7 @@ def _has_hf_flash_attn_2() -> bool:
 _HF_ATTN_IMPLEMENTATIONS = {"eager", "sdpa", "flash_attention_2", "flash_attention_3", "te"}
 # "tilelang" drives AutoModel's DSA (DeepSeek-style sparse attention) TileLang
 # kernels — the indexer + sparse MLA path for glm_moe_dsa / deepseek_v3.2.
-_CUSTOM_ATTN_IMPLEMENTATIONS = {"te", "sdpa", "flex", "tilelang"}
+_CUSTOM_ATTN_IMPLEMENTATIONS = {"te", "sdpa", "flex", "tilelang", "fa4"}
 _ALL_ATTN_IMPLEMENTATIONS = _HF_ATTN_IMPLEMENTATIONS | _CUSTOM_ATTN_IMPLEMENTATIONS
 
 

@@ -32,6 +32,8 @@ def _ray_runtime_env_vars():
         "RAY_ENABLE_ZERO_COPY_TORCH_TENSORS": os.environ.get("RAY_ENABLE_ZERO_COPY_TORCH_TENSORS", "1"),
     }
     for name in (
+        "FLASHINFER_CUBIN_DIR",
+        "FLASHINFER_NO_DOWNLOAD",
         "FLASHINFER_WORKSPACE_BASE",
         "FLASHINFER_WORKSPACE_DIR",
         "HF_HOME",

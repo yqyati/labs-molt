@@ -278,7 +278,8 @@ class _Rows:
 MAX_LEN = 8
 
 
-def test_tool_trajectory_preserves_schema_reasoning_and_calls():
+@pytest.mark.parametrize("serialized", [False, True])
+def test_tool_trajectory_preserves_schema_reasoning_and_calls(serialized):
     messages = [
         {"role": "user", "content": "Find the result"},
         {"role": "assistant", "content": "", "reasoning_content": "Search first",
@@ -291,7 +292,8 @@ def test_tool_trajectory_preserves_schema_reasoning_and_calls():
     ds.image_key = None
     ds.input_key, ds.output_key, ds.tool_key = "messages", None, "tools"
     ds.expand_image_placeholder = False
-    row = ds._build_row({"messages": messages, "tools": tools})
+    row = ds._build_row({"messages": json.dumps(messages) if serialized else messages,
+                         "tools": json.dumps(tools) if serialized else tools})
     assert json.loads(row["conversation"]) == messages
     ds.rows, ds._has_images = [row], False
 
@@ -322,6 +324,22 @@ def test_media_token_ids_come_from_the_shared_resolver():
     # The premise: this processor reports its video token as the unk id.
     assert processor.video_token_id == processor.unk_token_id
     assert ds.media_token_ids == media_token_ids(processor) == {_MediaTok.IMAGE_ID}
+
+
+@pytest.mark.parametrize("image_key, images", [(None, None), ("images", [])])
+def test_text_tool_image_marker_is_not_expanded(monkeypatch, image_key, images):
+    processor = _OmniProcessor()
+    monkeypatch.setattr("molt.datasets.sft_dataset.should_expand_image_placeholder", lambda _: True)
+    messages = [
+        {"role": "user", "content": "Read this page"},
+        {"role": "tool", "content": "RSS <image><url>logo.gif</url></image>"},
+        {"role": "assistant", "content": "A logo"},
+    ]
+    strategy = SimpleNamespace(args=SimpleNamespace(
+        data=SimpleNamespace(input_key="messages", output_key=None, tokenizer_chat_template=None)))
+    ds = SFTDataset(_Rows([{"messages": messages, "images": images}]), processor, 65536,
+                    strategy, image_key=image_key)
+    assert json.loads(ds.rows[0]["conversation"]) == messages
 
 
 def test_truncation_honors_max_len_when_the_video_token_is_unk(monkeypatch):

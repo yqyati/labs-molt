@@ -170,3 +170,4 @@ checkpoints
 /bench/
 
 /science_agent_trace.jsonl
+/third_party/flashinfer_cubin/

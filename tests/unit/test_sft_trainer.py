@@ -17,6 +17,7 @@ from contextlib import ExitStack
 from types import SimpleNamespace
 
 import torch
+import pytest
 
 from molt.trainer.sft_trainer import SFTTrainer
 
@@ -254,7 +255,8 @@ def test_backward_divides_main_loss_by_accumulated_gradient():
     assert w.grad.item() == 3.0 / 4
 
 
-def test_fit_logs_the_window_token_mean_not_a_microbatch_fraction():
+@pytest.mark.parametrize("save_every_epoch", [False, True])
+def test_fit_logs_the_window_token_mean_not_a_microbatch_fraction(save_every_epoch):
     # Every microbatch loss is divided by the WHOLE window's token count, so one alone is
     # a 1/accum_steps fraction. The step metric must be their sum (the quantity AutoModel's
     # train_ft reports as "loss", and the units eval already uses), while the per-microbatch
@@ -289,6 +291,9 @@ def test_fit_logs_the_window_token_mean_not_a_microbatch_fraction():
     ones = torch.ones(batch_size, seqlen, dtype=torch.long)
     trainer.train_dataloader = _Loader([(ones, ones, torch.ones(batch_size, seqlen), {})] * accum)
     trainer.epochs = 1
+    saved = []
+    strategy.save_model = lambda model, tokenizer, path: saved.append(path)
+    strategy.prune_checkpoints = lambda *args: None
     logged = []
     trainer.save_logs_and_checkpoints = lambda a, gs, bar, logs=None, states=None: logged.append(dict(logs))
 
@@ -296,7 +301,10 @@ def test_fit_logs_the_window_token_mean_not_a_microbatch_fraction():
         SimpleNamespace(
             train=SimpleNamespace(batch_size=batch_size * accum),
             eval=SimpleNamespace(steps=-1),
-            ckpt=SimpleNamespace(save_steps=-1),
+            ckpt=SimpleNamespace(
+                save_steps=-1, save_every_epoch=save_every_epoch,
+                output_dir="/tmp/sft-epoch-test", max_num=0, max_mem=float("inf"),
+            ),
             logger=SimpleNamespace(logging_steps=1),
         ),
         consumed_samples=0,
@@ -305,6 +313,7 @@ def test_fit_logs_the_window_token_mean_not_a_microbatch_fraction():
 
     window_token_mean = sum((-lp).sum().item() for lp in log_probs) / (accum * batch_size * (seqlen - 1))
     assert len(logged) == 1
+    assert saved == (["/tmp/sft-epoch-test/epoch1"] if save_every_epoch else [])
     assert abs(logged[0]["sft_loss"] - window_token_mean) < 1e-6, logged[0]["sft_loss"]
     assert "loss_mean" not in logged[0]  # one loss key, not a correct one next to a wrong one
     # Each microbatch reported its OWN per-token mean, on the same scale as the step metric.

@@ -142,7 +142,7 @@ class SFTDataset(Dataset):
         self.train_on_last_turn_only = train_on_last_turn_only
         # Qwen-VL needs a "<image>" string rewritten to structured content; Nemotron-Omni
         # renders the literal "<image>". Auto-detected from the tokenizer (same rule as RL).
-        self.expand_image_placeholder = should_expand_image_placeholder(tokenizer)
+        self.expand_image_placeholder = image_key is not None and should_expand_image_placeholder(tokenizer)
         # Image/video placeholder token ids. Truncation must never cut into an
         # image's placeholder run: pixel_values / image_grid_thw count every image
         # in full, so dropping placeholder tokens desyncs them and the model
@@ -225,6 +225,13 @@ class SFTDataset(Dataset):
         dict, or a bare assistant string.
         """
         prompt = row[self.input_key]
+        if isinstance(prompt, str) and prompt.lstrip().startswith("["):
+            try:
+                decoded = json.loads(prompt)
+            except json.JSONDecodeError:
+                decoded = None
+            if isinstance(decoded, list) and all(isinstance(m, dict) and "role" in m for m in decoded):
+                prompt = decoded
         reply = row.get(self.output_key) if self.output_key else None
         messages = list(prompt) if isinstance(prompt, list) else [{"role": "user", "content": prompt}]
         if isinstance(reply, list):
@@ -235,7 +242,7 @@ class SFTDataset(Dataset):
             messages.append({"role": "assistant", "content": reply})
         if not any(m.get("role") == "assistant" for m in messages):
             return None  # nothing to train on
-        if self.expand_image_placeholder:
+        if self.expand_image_placeholder and row.get(self.image_key):
             messages = [split_image_placeholder(m) for m in messages]
         return messages
 

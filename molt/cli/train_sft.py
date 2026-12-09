@@ -21,6 +21,15 @@ import math
 import os
 
 
+# Set before CLI validation imports molt.utils, which imports Transformers.
+# Remote-code files are copied non-atomically; concurrent ranks need separate caches.
+if "RANK" in os.environ:
+    module_cache = os.environ.get("HF_MODULES_CACHE") or os.path.join(
+        os.environ.get("HF_HOME", os.path.expanduser("~/.cache/huggingface")), "modules"
+    )
+    os.environ["HF_MODULES_CACHE"] = os.path.join(module_cache, f"rank{os.environ['RANK']}")
+
+
 def train(args):
     from molt.datasets import SFTDataset
     from molt.datasets.utils import blending_datasets
@@ -145,7 +154,7 @@ def train(args):
     )
 
     trainer.fit(args, consumed_samples, num_update_steps_per_epoch)
-    if not args.ckpt.disable_final_save:
+    if not args.ckpt.disable_final_save and not (args.ckpt.save_every_epoch and args.train.max_epochs > 0):
         strategy.save_model(model, tokenizer, args.ckpt.output_dir)
 
 
@@ -166,6 +175,10 @@ if __name__ == "__main__":
     add_optimizer_args(parser, prefix="", default_adam_lr=5e-6)
     # Checkpoints; SFT evaluates once per epoch when --eval.steps is -1.
     add_ckpt_args(parser, default_ckpt_path="./ckpt/checkpoints_sft")
+    parser.add_argument(
+        "--ckpt.save_every_epoch", action="store_true", default=False,
+        help="Save an HF model at each epoch end instead of step checkpoints; includes the final model.",
+    )
     # wandb + TensorBoard + logging cadence.
     add_logger_args(parser, default_wandb_project="molt_train_sft", run_name_prefix="sft")
 

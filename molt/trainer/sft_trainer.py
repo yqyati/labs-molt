@@ -303,6 +303,12 @@ class SFTTrainer:
                 )
 
             epoch_bar.update()
+            if getattr(args.ckpt, "save_every_epoch", False):
+                tag = f"epoch{epoch + 1}"
+                self.strategy.save_model(self.model, self.tokenizer, os.path.join(args.ckpt.output_dir, tag))
+                self.strategy.prune_checkpoints(
+                    args.ckpt.output_dir, tag, args.ckpt.max_num, args.ckpt.max_mem
+                )
 
         if self._wandb is not None and self.strategy.is_rank_0():
             self._wandb.finish()
@@ -329,7 +335,7 @@ class SFTTrainer:
 
         # save ckpt
         # TODO: save best model on dev, use loss/perplexity on whole dev dataset as metric
-        if global_step % args.ckpt.save_steps == 0:
+        if not getattr(args.ckpt, "save_every_epoch", False) and global_step % args.ckpt.save_steps == 0:
             tag = f"global_step{global_step}"
             if self.save_hf_ckpt:
                 hf_root = args.ckpt.output_dir

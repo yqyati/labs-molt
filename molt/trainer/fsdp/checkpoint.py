@@ -101,6 +101,9 @@ class CheckpointManager:
         from molt.utils.utils import convert_to_torch_dtype
 
         self._set_config_dtype(model.config, convert_to_torch_dtype(self.strategy.param_dtype))
+        if getattr(model.config, "model_type", None) == "qwen4_moe" and peft_config is None:
+            self._save_qwen4_hf(model, tokenizer, output_dir)
+            return
         with self._checkpoint_write():
             ckpt = self._build_checkpointer(
                 output_dir, save_consolidated=True, model=model, is_peft=peft_config is not None
@@ -109,6 +112,101 @@ class CheckpointManager:
             ckpt.save_model(model=model, weights_path=output_dir, tokenizer=tokenizer, peft_config=peft_config)
         with self._checkpoint_write():
             self._promote_hf_export(output_dir)
+
+    def _save_qwen4_hf(self, model, tokenizer, output_dir: str) -> None:
+        """Write final HF shards from CPU buffers, without on-disk staging or consolidation."""
+        import shutil
+        from safetensors.torch import save_file
+        from torch.distributed.tensor import DTensor
+        from nemo_automodel.components.checkpoint.stateful_wrappers import ModelState
+        from nemo_automodel.components.checkpoint.checkpointing import _maybe_adapt_state_dict_to_hf
+        from molt.utils.utils import convert_to_torch_dtype
+
+        rank = dist.get_rank() if dist.is_initialized() else 0
+        world = dist.get_world_size() if dist.is_initialized() else 1
+        dtype = convert_to_torch_dtype(self.strategy.param_dtype)
+        state = ModelState(model, False, cpu_offload=False).state_dict()
+        state = _maybe_adapt_state_dict_to_hf(model, state, device_mesh=self.strategy.moe_mesh)
+        state = {k: v for k, v in state.items() if torch.is_tensor(v) and not k.endswith("_extra_state")}
+        local_meta = {k: (tuple(v.shape), str(v.dtype)) for k, v in state.items()}
+        all_meta = [None] * world
+        if world > 1:
+            dist.all_gather_object(all_meta, local_meta)
+        else:
+            all_meta[0] = local_meta
+        owners = {}
+        for owner, metadata in enumerate(all_meta):
+            for name, spec in metadata.items():
+                if name in owners and all_meta[owners[name]][name] != spec:
+                    raise RuntimeError(f"HF export has inconsistent global shape/dtype for {name}")
+                owners.setdefault(name, owner)
+
+        forced = model.state_dict_adapter.forced_hf_dtype_mapping(state)
+        names = sorted(owners)
+        sizes = {}
+        for name in names:
+            shape, source_dtype = all_meta[owners[name]][name]
+            source_dtype = getattr(torch, source_dtype.removeprefix("torch."))
+            target = torch.float32 if forced.get(name) == "F32" else dtype if source_dtype.is_floating_point else source_dtype
+            sizes[name] = math.prod(shape) * torch.empty((), dtype=target).element_size()
+        # Each CPU buffer holds one final shard; a single oversized tensor stays intact.
+        assignments, shard, used = {}, 1, 0
+        for name in names:
+            if used and used + sizes[name] > 2 * 1024**3:
+                shard, used = shard + 1, 0
+            assignments[name] = f"model-{shard:05d}-of-{{total:05d}}.safetensors"
+            used += sizes[name]
+        assignments = {k: v.format(total=shard) for k, v in assignments.items()}
+        with self._checkpoint_write():
+            if rank == 0:
+                os.makedirs(output_dir, exist_ok=True)
+                if os.listdir(output_dir):
+                    raise FileExistsError(f"Direct HF export requires an empty directory: {output_dir}")
+
+        buffer, current_file = {}, None
+        for name in names:
+            filename = assignments[name]
+            if current_file is not None and filename != current_file:
+                with self._checkpoint_write():
+                    if rank == 0:
+                        save_file(buffer, os.path.join(output_dir, current_file), metadata={"format": "pt"})
+                buffer.clear()
+            current_file = filename
+            owner = owners[name]
+            tensor = state.get(name)
+            # DTensors reconstruct across their FSDP/EP meshes; the owner table's
+            # physical HF pieces occur on one rank only and need no global table gather.
+            if tensor is not None and isinstance(tensor, DTensor):
+                tensor = tensor.full_tensor()
+            if world > 1 and len([m for m in all_meta if name in m]) != world:
+                shape, source_dtype = all_meta[owner][name]
+                transfer_device = torch.device("cuda", torch.cuda.current_device()) if dist.get_backend() == "nccl" else torch.device("cpu")
+                if rank != owner:
+                    tensor = torch.empty(shape, dtype=getattr(torch, source_dtype.removeprefix("torch.")), device=transfer_device)
+                else:
+                    tensor = tensor.contiguous().to(transfer_device)
+                dist.broadcast(tensor, src=owner)
+            with self._checkpoint_write():
+                if rank == 0:
+                    if tensor is None:
+                        raise RuntimeError(f"Missing reconstructed HF tensor: {name}")
+                    target = torch.float32 if forced.get(name) == "F32" else dtype if tensor.is_floating_point() else tensor.dtype
+                    buffer[name] = tensor.detach().to(device="cpu", dtype=target).contiguous()
+            del tensor
+        with self._checkpoint_write():
+            if rank == 0:
+                save_file(buffer, os.path.join(output_dir, current_file), metadata={"format": "pt"})
+                model.config.save_pretrained(output_dir)
+                if tokenizer is not None:
+                    tokenizer.save_pretrained(output_dir)
+                _, source = self._checkpoint_source(model)
+                if source and os.path.isdir(source):
+                    for filename in os.listdir(source):
+                        if filename.endswith(".py") or filename == "generation_config.json":
+                            shutil.copy2(os.path.join(source, filename), os.path.join(output_dir, filename))
+                # An index is the completion marker; never publish it after partial writes.
+                with open(os.path.join(output_dir, "model.safetensors.index.json"), "w") as stream:
+                    json.dump({"metadata": {"total_size": sum(sizes.values())}, "weight_map": assignments}, stream, indent=2)
 
     @staticmethod
     def _set_config_dtype(config, dtype: torch.dtype) -> None:
