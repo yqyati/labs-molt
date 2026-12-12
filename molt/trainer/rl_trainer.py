@@ -698,6 +698,7 @@ class GenerateSamplesActor:
         # Fresh runs are already in sync (step-0 baseline + _next_eval_step=eval_steps).
         eval_synced = fresh_start
         for ep in range(episode, self.args.train.num_episodes):
+            self.samples_generator.collection_episode = ep
             # Reshuffle prompts each episode (seed+epoch); without this every
             # episode replays the identical order. The generator rebuilds its
             # iterator at the episode boundary, so the new epoch takes effect on

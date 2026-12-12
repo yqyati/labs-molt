@@ -295,14 +295,17 @@ class RouterGenerateClient:
             raise RuntimeError("/inference/v1/generate returned a logprobs.content entry without a logprob field.")
         logprobs = [{t: SimpleNamespace(logprob=float(item["logprob"]))} for t, item in zip(ids, content)]
         # Score centering (sampling_params.logprobs = k > 1): the sampler's top-k per token as two
-        # [n, k] arrays, the sampled token leading each row. vLLM >= 0.31.1 names the candidate with
+        # [n, k] arrays. vLLM >= 0.31.1 names the candidate with
         # a `token_id` field, 0.31.0 only as the "token_id:<id>" string.
         top_logprobs = None
         if (getattr(sampling_params, "logprobs", None) or 1) > 1:
             k = sampling_params.logprobs
             heads = [item.get("top_logprobs") or [] for item in content]
-            if any(len(h) != k for h in heads):
-                raise RuntimeError(f"/inference/v1/generate returned a top_logprobs row without exactly {k} entries.")
+            if any(len(h) not in (k, k + 1) for h in heads):
+                raise RuntimeError(f"/inference/v1/generate expected {k} top logprobs plus an optional sampled token; got row sizes {sorted(set(map(len, heads)))}.")
+            # vLLM includes the sampled token even when it falls outside the top-k.
+            # Keep the true probability-ranked head; its tail mass feeds score centering.
+            heads = [sorted(h, key=lambda e: float(e["logprob"]), reverse=True)[:k] for h in heads]
             top_logprobs = (
                 np.array(
                     [e["token_id"] if "token_id" in e else e["token"].rsplit(":", 1)[-1] for h in heads for e in h],

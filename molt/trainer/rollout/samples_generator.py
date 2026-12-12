@@ -290,6 +290,11 @@ class SamplesGenerator:
                     self._dataloader_iter, free_slots
                 )
                 prompts_dispatched += len(prompts)
+                block_episodes = os.environ.get("SCIENCE_AGENT_TRAIN_SITE_BLOCKLIST_EPISODES")
+                if block_episodes is not None:
+                    # Bind policy at dispatch; in-flight rollouts keep their original policy.
+                    blocked = self.collection_episode < int(block_episodes)
+                    labels = [dict(label, _science_train_site_blocklist=blocked) for label in labels]
                 if prompts:
                     self._inflight_rollouts.extend(
                         self._dispatch_to_agent_runners(prompts, labels, images=images, tools=tools, **generate_kwargs)

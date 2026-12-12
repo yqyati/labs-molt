@@ -337,6 +337,22 @@ def test_generate_forwards_logprobs_k_and_parses_top_logprobs_into_the_token_dic
     assert ids.tolist() == [[90, 7]] and log_probs[0].tolist() == pytest.approx([-0.1, -2.0])
 
 
+@pytest.mark.parametrize("extra_sampled", [False, True])
+def test_score_centering_keeps_true_topk_when_sampled_token_is_extra(extra_sampled):
+    head = [{"token_id": 7, "logprob": -0.1}, {"token_id": 8, "logprob": -0.2}]
+    sampled = 90 if extra_sampled else 7
+    if extra_sampled:
+        head.insert(0, {"token_id": sampled, "logprob": -4.0})
+    resp = {"choices": [{"token_ids": [sampled], "finish_reason": "stop", "logprobs": {
+        "content": [{"logprob": -4.0 if extra_sampled else -0.1, "top_logprobs": head}]}}]}
+    sp = SimpleNamespace(max_tokens=8, temperature=1.0, top_p=1.0, logprobs=2)
+    output, _ = asyncio.run(RouterGenerateClient(_FakeHttp({GEN: resp})).generate([1, 2], sp))
+    ids, logprobs = output.outputs[0].top_logprobs
+    assert ids.tolist() == [[7, 8]]
+    assert logprobs[0].tolist() == pytest.approx([-0.1, -0.2])
+    assert output.outputs[0].logprobs[0][sampled].logprob == pytest.approx(-4.0 if extra_sampled else -0.1)
+
+
 def test_generate_skips_frontend_detokenization_unless_stop_strings_need_it():
     http = _FakeHttp({GEN: _gen_resp([9], top_k=32)})
     sp = SimpleNamespace(max_tokens=8, temperature=1.0, top_p=1.0, logprobs=32)
@@ -360,7 +376,7 @@ def test_score_centering_rejects_unsupported_per_turn_sampling(overrides):
 
 def test_score_centering_rejects_missing_candidate_rows():
     sp = SimpleNamespace(max_tokens=8, temperature=1.0, top_p=1.0, logprobs=32)
-    with pytest.raises(RuntimeError, match="exactly 32"):
+    with pytest.raises(RuntimeError, match="expected 32 top logprobs"):
         asyncio.run(RouterGenerateClient(_FakeHttp({GEN: _gen_resp([9])})).generate([1, 2], sp))
 
 

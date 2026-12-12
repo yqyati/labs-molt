@@ -43,6 +43,9 @@ from science_agent.eval.numeric_judge import compare_numeric
 from react_agent_openai_api_tools import MultiTurnReactAgent  # noqa: E402
 from sandbox_gateway import sandbox_run_scope, shared_sandbox_run  # noqa: E402
 from judge_client import judge_answer, science_answer_judge_messages  # noqa: E402
+from tool_url_guard import (  # noqa: E402
+    SITE_BLOCK_MESSAGE, capture_guard_context, guard_context_scope, training_site_blocklist_enabled,
+)
 
 
 def _text(value) -> str:
@@ -163,9 +166,16 @@ class ScienceLegacyReactAgent(ChatAgent):
         # Keep preparation and tool execution in the same scoped thread; cancellation
         # must not delete the Sandbox while an upload is still in progress.
         def run_prepared():
-            if data_type == "bixbench":
-                shared_sandbox_run().prepare_input_files(sample["input_files"])
-            return agent._run(task, ctx.model_name)
+            policy_env = dict(os.environ)
+            if "_science_train_site_blocklist" in sample:
+                policy_env["SCIENCE_AGENT_TRAIN_SITE_BLOCKLIST"] = str(int(sample["_science_train_site_blocklist"]))
+            with guard_context_scope(capture_guard_context(policy_env)):
+                if training_site_blocklist_enabled():
+                    system_prompt = agent._build_system_prompt() + "\n\n" + SITE_BLOCK_MESSAGE
+                    agent._build_system_prompt = lambda: system_prompt
+                if data_type == "bixbench":
+                    shared_sandbox_run().prepare_input_files(sample["input_files"])
+                return agent._run(task, ctx.model_name)
 
         agent_task = asyncio.create_task(asyncio.to_thread(run_prepared))
         try:
@@ -249,22 +259,27 @@ class ScienceLegacyReactAgent(ChatAgent):
             spans = find_boxed_spans(prediction)
             candidate = spans[0].content if len(spans) == 1 else prediction
             grade = compare_numeric(candidate, numeric)
-            reward = -1.0 if grade["correct"] is None else float(grade["correct"])
-            return Result(truncated=truncated, reward=torch.tensor(reward, dtype=torch.float32),
-                score=torch.tensor(reward, dtype=torch.float32), info={
-                    **truncation_info,
-                    "science_reward_mode": "programmatic",
-                    "science_judge_backend": "local:numeric",
-                    "science_judge_valid": torch.tensor(float(grade["correct"] is not None), dtype=torch.float32),
-                    "science_judge_score": torch.tensor(reward, dtype=torch.float32),
-                    "science_judge_reason": grade["reason"],
-                    "science_numeric_comparison": json.dumps(grade),
-                    "science_prediction": prediction,
-                    "science_prediction_chars": torch.tensor(float(len(prediction)), dtype=torch.float32),
-                    "science_prediction_empty": torch.tensor(0.0, dtype=torch.float32),
-                    "science_messages": json.dumps(result.get("messages", []), ensure_ascii=False, default=str),
-                    "science_termination": termination,
-                })
+            if grade["correct"] is not None:
+                reward = float(grade["correct"])
+                return Result(truncated=truncated, reward=torch.tensor(reward, dtype=torch.float32),
+                    score=torch.tensor(reward, dtype=torch.float32), info={
+                        **truncation_info,
+                        "science_reward_mode": "programmatic",
+                        "science_judge_backend": "local:numeric",
+                        "science_judge_valid": torch.tensor(float(grade["correct"] is not None), dtype=torch.float32),
+                        "science_judge_score": torch.tensor(reward, dtype=torch.float32),
+                        "science_judge_reason": grade["reason"],
+                        "science_numeric_comparison": json.dumps(grade),
+                        "science_prediction": prediction,
+                        "science_prediction_chars": torch.tensor(float(len(prediction)), dtype=torch.float32),
+                        "science_prediction_empty": torch.tensor(0.0, dtype=torch.float32),
+                        "science_messages": json.dumps(result.get("messages", []), ensure_ascii=False, default=str),
+                        "science_termination": termination,
+                    })
+            truncation_info.update({
+                "science_numeric_fallback": torch.tensor(1.0, dtype=torch.float32),
+                "science_numeric_comparison": json.dumps(grade),
+            })
         if data_type == "bixbench" and rule["type"] != "llm":
             spans = find_boxed_spans(prediction)
             candidate = spans[0].content if len(spans) == 1 else prediction
@@ -311,7 +326,7 @@ class ScienceLegacyReactAgent(ChatAgent):
                     "science_messages": json.dumps(result.get("messages", []), ensure_ascii=False, default=str),
                     "science_termination": termination,
                 })
-        reward_mode = os.environ.get("SCIENCE_AGENT_REWARD_MODE", "judge").strip().lower() if data_type == "science_qa" else "judge"
+        reward_mode = os.environ.get("SCIENCE_AGENT_REWARD_MODE", "judge").strip().lower() if data_type == "science_qa" and numeric.get("type") != "numeric" else "judge"
         if reward_mode == "f1":
             f1 = _token_f1(prediction, reference)
             logger.warning(
@@ -347,7 +362,24 @@ class ScienceLegacyReactAgent(ChatAgent):
                     "science_messages": json.dumps(result.get("messages", []) if isinstance(result, dict) else [], ensure_ascii=False, default=str),
                 },
             )
-        if amo_protocol:
+        if numeric.get("type") == "numeric":
+            next_protocol = True
+            judge_system_prompt = "You are a strict grader for numerical science answers."
+            judge_user_prompt = (
+                "Grade the candidate's final answer using the numeric rule below. "
+                "The rule's value and absolute tolerance are in canonical units; bare candidate numbers "
+                "use the declared output unit and scale. Convert explicit units before comparing. "
+                "Accept only a finite scalar with matching dimensions and error <= "
+                "max(absolute_tolerance, abs(value) * relative_tolerance). "
+                "Accept equivalent expressions and harmless formatting. Ambiguous alternatives, "
+                "missing answers, and answers that do not determine a scalar are incorrect. "
+                "Do not solve the problem on the candidate's behalf.\n\n"
+                f"Problem:\n{ctx.prompt}\n\nReference answer:\n{reference}\n\n"
+                f"Numeric rule:\n{json.dumps(numeric, ensure_ascii=False)}\n\n"
+                f"Candidate answer:\n{prediction}\n\n"
+                'Return only valid JSON: {"correct": true/false, "reason": "brief explanation"}.'
+            )
+        elif amo_protocol:
             judge_system_prompt = "You are a strict grader for mathematical competition answers."
             judge_user_prompt = (
                 "You are grading an attempted answer to a mathematical competition problem.\n"

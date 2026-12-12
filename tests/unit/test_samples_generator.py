@@ -195,6 +195,41 @@ def test_generate_samples_returns_batch_as_rollouts_finish_and_keeps_pool_satura
     assert exhausted is False
 
 
+def test_training_site_policy_follows_episode_and_preserves_async_pool(monkeypatch):
+    monkeypatch.setenv("SCIENCE_AGENT_TRAIN_SITE_BLOCKLIST_EPISODES", "1")
+    generator = object.__new__(SamplesGenerator)
+    generator.args = SimpleNamespace(
+        rollout=SimpleNamespace(batch_size=2, n_samples_per_prompt=1, vllm_generate_batch_size=3),
+        algo=SimpleNamespace(dynamic_filtering_enable=False),
+        train=SimpleNamespace(partial_rollout_enable=True),
+        ckpt=SimpleNamespace(warm_resume_rollouts=False),
+        actor=SimpleNamespace(num_nodes=1, num_gpus_per_node=1),
+        fsdp=SimpleNamespace(cp_size=1, tp_size=1),
+    )
+    labels = [{"id": f"q{i}"} for i in range(5)]
+    generator.prompts_dataloader = [
+        (i, [f"p{i}"], [label], [None], [None]) for i, label in enumerate(labels)
+    ]
+    _wire_fake_vllm(generator, monkeypatch, _sample)
+    dispatched = []
+
+    def dispatch(prompts, labels, **kwargs):
+        dispatched.extend(labels)
+        return [SimpleNamespace(group_id=prompt) for prompt in prompts]
+
+    generator._dispatch_to_agent_runners = dispatch
+    for episode in range(2):
+        generator.collection_episode = episode
+        _, _, _, exhausted = generator.generate_samples()
+        assert not exhausted and len(generator._inflight_rollouts) == 2
+        while not exhausted:
+            _, _, _, exhausted = generator.generate_samples()
+        assert len(dispatched) == 5 * (episode + 1)
+        assert all(label["_science_train_site_blocklist"] == (episode == 0)
+                   for label in dispatched[episode * 5:])
+    assert all("_science_train_site_blocklist" not in label for label in labels)
+
+
 def test_generate_samples_emits_short_batch_when_dataloader_exhausted(monkeypatch):
     generator = object.__new__(SamplesGenerator)
     generator.args = SimpleNamespace(
@@ -232,6 +267,7 @@ def _wire_eval_generator(generator, monkeypatch, num_prompts):
 
 
 def test_generate_eval_samples_uses_independent_eval_batch_size(monkeypatch):
+    monkeypatch.setenv("SCIENCE_AGENT_TRAIN_SITE_BLOCKLIST_EPISODES", "1")
     generator = object.__new__(SamplesGenerator)
     generator.args = SimpleNamespace(
         rollout=SimpleNamespace(batch_size=1, n_samples_per_prompt=1),
